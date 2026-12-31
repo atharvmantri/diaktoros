@@ -40,7 +40,7 @@ def named(folder: pathlib.Path, suffix: str, error) -> list[pathlib.Path]:
     try:
         with os.scandir(folder) as listing:
             return sorted(folder / entry.name for entry in listing if entry.name.endswith(suffix))
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError:
         return []
     except OSError as exc:
         raise error(f"cannot read {folder}: {exc.strerror or exc}") from exc
