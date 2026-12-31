@@ -30,6 +30,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import sqlite3
 import time
 
@@ -240,6 +241,20 @@ def dead(info: dict | None) -> bool:
     return info is not None and not _running()
 
 
+def finish(info: dict) -> str:
+    """The command that ends the pause of a marker whose holder died: ``migrate``, or the
+    ``restore`` it names, since ``migrate`` would lift the pause over a half-restored install."""
+    archive = info.get("restore")
+    return f"hermes dk restore {shlex.quote(str(archive))} --force" if archive else "hermes dk migrate"
+
+
+def half_restored(info: dict) -> str:
+    """What a restore that stopped may have left, and what to do next (#3842)."""
+    return (f"a restore (pid {info.get('pid')}) did not finish: some files may be the archive's "
+            "and others, such as the run ledger, from before it. Run "
+            f"`{finish(info)}` to finish it, or restore the pre-restore backup it made to undo it")
+
+
 def describe(info: dict | None) -> str:
     """One line for the watchdog, explain and the worker about a held marker."""
     if info is None:
@@ -252,14 +267,18 @@ def describe(info: dict | None) -> str:
     if info.get("backup"):
         return f"a backup is copying the install (pid {info.get('pid')}, since {when})"
     if not dead(info):
-        return f"`migrate` is running (pid {info.get('pid')}, since {when})"
+        return (f"`{'restore' if info.get('restore') else 'migrate'}` is running "
+                f"(pid {info.get('pid')}, since {when})")
+    if info.get("restore"):
+        return half_restored(info)
     return (f"a `migrate` started {when} did not finish (pid {info.get('pid')} is gone): its "
             "records may be half moved — run `migrate` again to finish it")
 
 
 @contextlib.contextmanager
-def hold():
-    """Hold the marker for one migration; yields what an interrupted one left, if anything."""
+def hold(**facts):
+    """Hold the marker for one migration; yields what an interrupted one left, if anything.
+    ``facts`` go in the marker: ``restore``, the archive a restore puts back."""
     path = marker_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, owned = os.open(lock_path(), os.O_CREAT | os.O_RDWR, 0o600), False
@@ -279,7 +298,7 @@ def hold():
                 os.link(path, kept)
             except OSError:
                 atomic_write(kept, path.read_bytes())
-        mine = {"pid": os.getpid(), "started": time.time()}
+        mine = {"pid": os.getpid(), "started": time.time(), **facts}
         state_mod._atomic_write(path, mine)
         yield left
         # Only a normal exit clears the marker (#766): an exception (KeyboardInterrupt too) may
@@ -319,10 +338,10 @@ def snapshot_refusal() -> str:
 
 def keep_paused(info: dict) -> None:
     """Put the marker back after restoring an archive taken mid-migration (#1054), so the
-    install stays paused until ``migrate`` runs again and finishes the move. ``hold`` leaves a
-    marker it did not write in place when it exits."""
+    install stays paused until ``finish``'s command runs. ``hold`` leaves a marker it did not
+    write in place when it exits."""
     state_mod._atomic_write(marker_path(), {"pid": info.get("pid"), "started": info.get("started"),
-                                            "restored": time.time()})
+                                            "restore": info.get("restore"), "restored": time.time()})
 
 
 def keep_left(left: dict | None) -> None:

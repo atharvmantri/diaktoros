@@ -188,6 +188,16 @@ class Paused(fg.Base):
             self.sweep(drain=True)                 # a drain prints and sends nothing
         again.assert_not_called()
 
+    def test_a_dead_restores_notice_names_the_restore_to_run_and_not_migrate(self):
+        # #3842: ``migrate`` would lift the pause over a half-restored install.
+        (self.root / "state").mkdir(exist_ok=True)
+        migrate.marker_path().write_text(json.dumps({"pid": 1, "started": 1, "restore": "/b.gz"}))
+        with mock.patch.object(watchdog.observer, "notify") as notify:
+            out = self.sweep()
+        for said in (out, notify.call_args.kwargs["outcome"]):
+            self.assertIn("`hermes dk restore /b.gz --force`", said)
+            self.assertNotIn("dk migrate", said)
+
     def test_the_dead_migrate_notice_is_sent_once_per_marker(self):
         # Through the real observer ledger: the next sweep finds it recorded and posts nothing.
         (self.root / "state").mkdir(exist_ok=True)

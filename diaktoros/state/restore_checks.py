@@ -403,7 +403,7 @@ def as_found(path, *, wal: bool = False) -> tuple | None:
         return None
     if wal and not at.st_size:
         return None
-    return at.st_dev, at.st_ino, at.st_size, at.st_mtime_ns
+    return at.st_dev, at.st_ino, at.st_size, at.st_size and at.st_mtime_ns
 
 
 def found_now(manifest: dict) -> dict:
