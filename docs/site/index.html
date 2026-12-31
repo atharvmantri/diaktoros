@@ -425,26 +425,26 @@ Nothing was posted to GitHub and nothing was installed.</pre>
       <!-- release:start: release.json, rendered by render-release.py; edit the file, not this -->
       <div class="section-head">
         <div>
-          <div class="section-index">05 / New in v0.8.2</div>
-          <h2 id="release-title">What couldn&#x27;t wait.</h2>
+          <div class="section-index">05 / New in v0.8.3</div>
+          <h2 id="release-title">Keeping up with Hermes.</h2>
         </div>
-        <p class="section-intro">7 features, 41 fixes and 2 internal changes. <a href="https://github.com/coe0718/diaktoros/releases/tag/v0.8.2" target="_blank" rel="noopener noreferrer">Read the v0.8.2 notes</a></p>
+        <p class="section-intro">53 fixes, 1 docs change and 3 internal changes. <a href="https://github.com/coe0718/diaktoros/releases/tag/v0.8.3" target="_blank" rel="noopener noreferrer">Read the v0.8.3 notes</a></p>
       </div>
       <div class="release-points" data-count="4">
         <article class="proof-point">
-          <h3>Restore keeps a copy of what it replaces.</h3>
-          <p>The backup a restore takes first now holds every file it overwrites, so you can undo it. If it can&#x27;t keep a copy of a file, it stops before writing and names the file.</p>
-          <p><a href="https://github.com/coe0718/diaktoros/pull/3802" target="_blank" rel="noopener noreferrer">See #3802</a></p>
+          <h3>Agents on Claude models work with the new Hermes.</h3>
+          <p>A Hermes change of December 31, 2026 stopped every agent on a Claude model before its turn began. This release works with that Hermes and with older ones, back to 1.1.0.</p>
+          <p><a href="https://github.com/coe0718/diaktoros/pull/3991" target="_blank" rel="noopener noreferrer">See #3991</a></p>
         </article>
         <article class="proof-point">
-          <h3>A turn can only ask its model to answer.</h3>
-          <p>Agents run with no network, but a model&#x27;s provider has one. Requests are now cut down to what Hermes itself sends, so an agent can&#x27;t ask the provider to search the web, run code or call another server.</p>
-          <p><a href="https://github.com/coe0718/diaktoros/pull/3801" target="_blank" rel="noopener noreferrer">See #3801</a></p>
+          <h3>A small mistake no longer loses the work.</h3>
+          <p>When a fixer&#x27;s finished work was refused over a small mistake in its request, the turn ended and the work was gone. It is now told what to correct, and can send it again.</p>
+          <p><a href="https://github.com/coe0718/diaktoros/pull/3954" target="_blank" rel="noopener noreferrer">See #3954</a></p>
         </article>
         <article class="proof-point">
-          <h3>Long answers arrive whole.</h3>
-          <p>A long streamed answer was cut off at 4 MB, below the length a turn is allowed. The agent then asked for all of it again. It now arrives whole, and its tokens are counted.</p>
-          <p><a href="https://github.com/coe0718/diaktoros/pull/3841" target="_blank" rel="noopener noreferrer">See #3841</a></p>
+          <h3>Reviewers see what a CI fix changed.</h3>
+          <p>After a fixer repairs a red build, the next review must check that no test was weakened. The reviewer is now shown those changes, so it can answer that itself instead of asking for a ruling.</p>
+          <p><a href="https://github.com/coe0718/diaktoros/pull/3957" target="_blank" rel="noopener noreferrer">See #3957</a></p>
         </article>
         <article class="proof-point">
           <h3>New here? Start with the guided setup.</h3>
@@ -452,7 +452,7 @@ Nothing was posted to GitHub and nothing was installed.</pre>
           <p><a href="https://github.com/coe0718/diaktoros/pull/2916" target="_blank" rel="noopener noreferrer">See #2916</a> &middot; <a href="https://github.com/coe0718/diaktoros/releases/tag/v0.8.0" target="_blank" rel="noopener noreferrer">Read the v0.8.0 notes</a></p>
         </article>
       </div>
-      <p class="release-also">Also: <a href="https://github.com/coe0718/diaktoros/pull/3794" target="_blank" rel="noopener noreferrer">A profile&#x27;s provider settings now reach its turns</a>, <a href="https://github.com/coe0718/diaktoros/pull/3790" target="_blank" rel="noopener noreferrer">Repositories with a capital letter in their name now work</a>, <a href="https://github.com/coe0718/diaktoros/pull/3793" target="_blank" rel="noopener noreferrer">One bad loop file no longer stops your other loops</a>, <a href="https://github.com/coe0718/diaktoros/pull/3813" target="_blank" rel="noopener noreferrer">A change request renewed after a dispute reaches the fixer</a>, <a href="https://github.com/coe0718/diaktoros/pull/3832" target="_blank" rel="noopener noreferrer">doctor names the watchdog script that exists</a>, <a href="https://github.com/coe0718/diaktoros/pull/3849" target="_blank" rel="noopener noreferrer">One damaged cleanup record no longer hides the others</a></p>
+      <p class="release-also">Also: <a href="https://github.com/coe0718/diaktoros/pull/3960" target="_blank" rel="noopener noreferrer">A finding the adjudicator accepted stays settled</a>, <a href="https://github.com/coe0718/diaktoros/pull/3953" target="_blank" rel="noopener noreferrer">A pull request accepted in a ruling still gets its conflicts fixed</a>, <a href="https://github.com/coe0718/diaktoros/pull/3931" target="_blank" rel="noopener noreferrer">A backup stops when it can&#x27;t read a file</a>, <a href="https://github.com/coe0718/diaktoros/pull/3928" target="_blank" rel="noopener noreferrer">Branch names with #, % or ? work everywhere</a>, <a href="https://github.com/coe0718/diaktoros/pull/3888" target="_blank" rel="noopener noreferrer">An empty OpenRouter reply is not served again from its cache</a>, <a href="https://github.com/coe0718/diaktoros/pull/3918" target="_blank" rel="noopener noreferrer">The setup docs match what setup asks</a></p>
       <!-- release:end -->
     </section>
 
