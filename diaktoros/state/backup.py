@@ -285,7 +285,9 @@ def watchdog_job() -> dict | None:
     """The shared watchdog job's schedule and delivery target, as the scheduler stores them."""
     from .. import doctor
     from ..cli import common as cli_common  # noqa: PLC0415 - heavy modules
-    jobs, _ = cli_common._cron_jobs({"id": ""})
+    jobs, err = cli_common._cron_jobs({"id": ""})
+    if err:
+        raise BackupError(f"cannot read cron jobs: {err}")
     for job in jobs or []:
         if str(job.get("name") or "").strip() in cli_common.SHARED_JOB_NAMES:
             return {"name": str(job["name"]).strip(), "schedule": doctor._job_schedule(job),
