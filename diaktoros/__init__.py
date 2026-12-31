@@ -17,7 +17,7 @@ every step is a script that either fires or says why not, and a watchdog reads G
 state directly rather than trusting any announcement.
 """
 
-__version__ = "0.8.2"
+__version__ = "0.8.3"
 
 import time as _time  # noqa: E402
 

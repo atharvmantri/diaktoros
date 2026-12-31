@@ -14,7 +14,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import diaktoros  # noqa: E402
 
-RELEASE = "0.8.2"
+RELEASE = "0.8.3"
 MIN_HERMES = "1.1.0"      # what ci.yml's HERMES_PINNED is: the oldest Hermes the plugin is tested on
 
 

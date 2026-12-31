@@ -1,22 +1,22 @@
 {
-  "version": "v0.8.2",
-  "headline": "What couldn't wait.",
-  "since": "v0.8.1",
-  "released": "2026-12-30",
-  "url": "https://github.com/coe0718/diaktoros/releases/tag/v0.8.2",
-  "notes_url": "https://github.com/coe0718/diaktoros/releases/tag/v0.8.2",
+  "version": "v0.8.3",
+  "headline": "Keeping up with Hermes.",
+  "since": "v0.8.2",
+  "released": "2026-12-31",
+  "url": "https://github.com/coe0718/diaktoros/releases/tag/v0.8.3",
+  "notes_url": "https://github.com/coe0718/diaktoros/releases/tag/v0.8.3",
   "cards": 4,
   "counts": {
-    "feature": 7,
-    "fix": 41,
-    "internal": 2
+    "fix": 53,
+    "docs": 1,
+    "internal": 3
   },
   "highlights": [
     {
-      "number": 3802,
-      "url": "https://github.com/coe0718/diaktoros/pull/3802",
-      "title": "Restore keeps a copy of what it replaces.",
-      "note": "The backup a restore takes first now holds every file it overwrites, so you can undo it. If it can't keep a copy of a file, it stops before writing and names the file.",
+      "number": 3991,
+      "url": "https://github.com/coe0718/diaktoros/pull/3991",
+      "title": "Agents on Claude models work with the new Hermes.",
+      "note": "A Hermes change of December 31, 2026 stopped every agent on a Claude model before its turn began. This release works with that Hermes and with older ones, back to 1.1.0.",
       "by": {
         "login": "coe0718",
         "who": "maintainer",
@@ -24,21 +24,21 @@
       }
     },
     {
-      "number": 3801,
-      "url": "https://github.com/coe0718/diaktoros/pull/3801",
-      "title": "A turn can only ask its model to answer.",
-      "note": "Agents run with no network, but a model's provider has one. Requests are now cut down to what Hermes itself sends, so an agent can't ask the provider to search the web, run code or call another server.",
+      "number": 3954,
+      "url": "https://github.com/coe0718/diaktoros/pull/3954",
+      "title": "A small mistake no longer loses the work.",
+      "note": "When a fixer's finished work was refused over a small mistake in its request, the turn ended and the work was gone. It is now told what to correct, and can send it again.",
       "by": {
-        "login": "coe0718",
-        "who": "maintainer",
-        "why": "the author is a maintainer's account: the maintainer, or an agent working as them"
+        "login": "drey-coe1",
+        "who": "agent",
+        "why": "the loop's issue fixer opened it (ledger)"
       }
     },
     {
-      "number": 3841,
-      "url": "https://github.com/coe0718/diaktoros/pull/3841",
-      "title": "Long answers arrive whole.",
-      "note": "A long streamed answer was cut off at 4 MB, below the length a turn is allowed. The agent then asked for all of it again. It now arrives whole, and its tokens are counted.",
+      "number": 3957,
+      "url": "https://github.com/coe0718/diaktoros/pull/3957",
+      "title": "Reviewers see what a CI fix changed.",
+      "note": "After a fixer repairs a red build, the next review must check that no test was weakened. The reviewer is now shown those changes, so it can answer that itself instead of asking for a ruling.",
       "by": {
         "login": "coe0718",
         "who": "maintainer",
@@ -61,9 +61,9 @@
       }
     },
     {
-      "number": 3794,
-      "url": "https://github.com/coe0718/diaktoros/pull/3794",
-      "title": "A profile's provider settings now reach its turns",
+      "number": 3960,
+      "url": "https://github.com/coe0718/diaktoros/pull/3960",
+      "title": "A finding the adjudicator accepted stays settled",
       "by": {
         "login": "coe0718",
         "who": "maintainer",
@@ -71,9 +71,19 @@
       }
     },
     {
-      "number": 3790,
-      "url": "https://github.com/coe0718/diaktoros/pull/3790",
-      "title": "Repositories with a capital letter in their name now work",
+      "number": 3953,
+      "url": "https://github.com/coe0718/diaktoros/pull/3953",
+      "title": "A pull request accepted in a ruling still gets its conflicts fixed",
+      "by": {
+        "login": "drey-coe1",
+        "who": "agent",
+        "why": "the loop's issue fixer opened it (ledger)"
+      }
+    },
+    {
+      "number": 3931,
+      "url": "https://github.com/coe0718/diaktoros/pull/3931",
+      "title": "A backup stops when it can't read a file",
       "by": {
         "login": "coe0718",
         "who": "maintainer",
@@ -81,9 +91,9 @@
       }
     },
     {
-      "number": 3793,
-      "url": "https://github.com/coe0718/diaktoros/pull/3793",
-      "title": "One bad loop file no longer stops your other loops",
+      "number": 3928,
+      "url": "https://github.com/coe0718/diaktoros/pull/3928",
+      "title": "Branch names with #, % or ? work everywhere",
       "by": {
         "login": "coe0718",
         "who": "maintainer",
@@ -91,31 +101,21 @@
       }
     },
     {
-      "number": 3813,
-      "url": "https://github.com/coe0718/diaktoros/pull/3813",
-      "title": "A change request renewed after a dispute reaches the fixer",
+      "number": 3888,
+      "url": "https://github.com/coe0718/diaktoros/pull/3888",
+      "title": "An empty OpenRouter reply is not served again from its cache",
       "by": {
-        "login": "coe0718",
-        "who": "maintainer",
-        "why": "the author is a maintainer's account: the maintainer, or an agent working as them"
-      }
-    },
-    {
-      "number": 3832,
-      "url": "https://github.com/coe0718/diaktoros/pull/3832",
-      "title": "doctor names the watchdog script that exists",
-      "by": {
-        "login": "DBrotkatze",
+        "login": "Beehtrix",
         "who": "outside",
         "why": "the author is neither the loop's account nor a maintainer's"
       }
     },
     {
-      "number": 3849,
-      "url": "https://github.com/coe0718/diaktoros/pull/3849",
-      "title": "One damaged cleanup record no longer hides the others",
+      "number": 3918,
+      "url": "https://github.com/coe0718/diaktoros/pull/3918",
+      "title": "The setup docs match what setup asks",
       "by": {
-        "login": "Beehtrix",
+        "login": "JuanWithJunJie",
         "who": "outside",
         "why": "the author is neither the loop's account nor a maintainer's"
       }
