@@ -238,8 +238,10 @@ def _transient(path: pathlib.Path, root: pathlib.Path) -> bool:
     if path.name in _LOCK_NAMES:
         try:
             return path.stat().st_size == 0
-        except OSError:
+        except FileNotFoundError:
             return True      # gone between the listing and now: nothing to archive
+        except OSError as exc:
+            raise BackupError(f"cannot read {path}: {exc.strerror or exc}") from exc
     return util.is_temp_name(path.name) and util.temp_in_use(path)
 
 
