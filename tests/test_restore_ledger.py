@@ -17,6 +17,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -459,7 +460,12 @@ class Stopped(Ledger):
 
     def test_an_interrupt_as_the_rows_go_in_leaves_all_old_or_all_new(self):
         """#4109: a Ctrl-C at each moment around the last page and the commit. It was taken for
-        committed a little early: the archive's files stayed beside the old ledger."""
+        committed a little early: the archive's files stayed beside the old ledger. With another
+        thread in the process, which takes a signal this one has masked."""
+        end = threading.Event()
+        threading.Thread(target=end.wait, daemon=True).start()
+        self.addCleanup(end.set)
+        handler = signal.getsignal(signal.SIGINT)
         connect, real = sqlite3.connect, restore_undo.put_rows
         last, done = (lambda status, left: left == 1), (lambda status, left: status == sqlite3.SQLITE_DONE)
         for when, late, new in ((last, False, False), (last, True, True), (done, False, True),
@@ -485,7 +491,16 @@ class Stopped(Ledger):
                     self.restore()
                 self.assert_is(*(([1], SAVED) if new else ([2], LIVE)))
                 self.assertEqual(bool(migrate.migrating()["restore"]), new)
-                self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, ()), set())
+                self.assertIs(signal.getsignal(signal.SIGINT), handler)
+
+    def test_a_restore_in_another_thread_goes_through(self):
+        """No signal handler may be set there, and no Ctrl-C comes."""
+        done = []
+        other = threading.Thread(target=lambda: done.append(self.restore()))
+        other.start()
+        other.join()
+        self.assertEqual(done[0][0], 0, done)
+        self.assert_is([1], SAVED)
 
     def test_the_command_that_finishes_it_allows_the_directories_this_one_was_allowed(self):
         """#4110: a loop's state directory outside the home."""

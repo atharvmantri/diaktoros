@@ -12,6 +12,7 @@ import os
 import pathlib
 import signal
 import sqlite3
+import threading
 
 from .. import util
 from ..gate.failures import _fsync_dir
@@ -48,17 +49,19 @@ def put_new(staged: pathlib.Path, target: pathlib.Path) -> None:
 
 @contextlib.contextmanager
 def _ctrl_c_after():
-    """A Ctrl-C in the block, from where the block holds it back, is delivered at its end: what it
-    does and the note of it are one step. Restored to what it was, on any way out."""
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    """Yields what holds a Ctrl-C back from there on, until the block ends: what is done and the
+    note of it are one step. By its handler, which Python runs in the main thread: a signal mask
+    is one thread's, and any other thread of the process would take the signal for it."""
+    handler, held = signal.getsignal(signal.SIGINT), []
+    if not callable(handler) or threading.current_thread() is not threading.main_thread():
+        yield lambda: None                 # nothing is raised here
+        return
     try:
-        yield
+        yield lambda: signal.signal(signal.SIGINT, lambda *args: held.append(args))
     finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-
-
-def _hold_ctrl_c() -> None:
-    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+        signal.signal(signal.SIGINT, handler)
+        if held:
+            handler(*held[0])
 
 
 def swap_in(staged: list[tuple[pathlib.Path, pathlib.Path]],
@@ -68,8 +71,8 @@ def swap_in(staged: list[tuple[pathlib.Path, pathlib.Path]],
     displaces is renamed aside first, as ``(path, aside)``; a path that did not exist is ``(path,
     None)``. The staged file stays, for ``roll_back``."""
     for tmp, target in staged:
-        with _ctrl_c_after():
-            _hold_ctrl_c()
+        with _ctrl_c_after() as hold:
+            hold()
             aside = util.set_aside(target, "pre-restore") if os.path.lexists(target) else None
             undo.append((target, aside))
         if aside:
@@ -136,7 +139,7 @@ def put_rows(staged: pathlib.Path, target: pathlib.Path, undo: list, found: dict
                     require_same(path, path, found, wal=path != target)
             require_untouched(undo, found)
         if remaining == 1:                 # the next step copies it, and commits
-            _hold_ctrl_c()
+            hold()
         if status == sqlite3.SQLITE_DONE:
             committed.append(True)
     for folder in {path.parent for path, _ in undo}:       # their new names, before the commit
@@ -145,7 +148,7 @@ def put_rows(staged: pathlib.Path, target: pathlib.Path, undo: list, found: dict
     with contextlib.closing(source), contextlib.closing(sqlite3.connect(
             f"{target.as_uri()}?mode=rw", uri=True, timeout=LOCK_WAIT_S)) as live:
         live.execute("PRAGMA synchronous=FULL")            # as the supervisor: a commit is on disk
-        with _ctrl_c_after():
+        with _ctrl_c_after() as hold:
             source.backup(live, pages=1, progress=step)
 
 
