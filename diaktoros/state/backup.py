@@ -659,16 +659,15 @@ def _put_files(archive: pathlib.Path, manifest: dict, settled: list[dict],
 
     Every member is first streamed to a temp file beside its target (``_stage``), so a member that
     cannot be read or a full disk fails before anything live is touched; such a failure is raised
-    as ``NothingWritten`` (a ``KeyboardInterrupt`` is not wrapped). Only then are the staged
-    files swapped in (``restore_undo.swap_in``), each displaced file renamed aside and journalled; if a swap
-    fails, the journal is rolled back (``restore_undo``) and the live files are what they were. A
-    rollback that itself fails is named in the ``BackupError``, with where each original was left.
-    Directories created for new targets are not removed. Then every absolute state directory the
-    manifest declares is created. The ledger is not swapped: its rows go into the live file, last
-    (``restore_undo.put_rows``), and once they have, nothing is rolled back. The runs marked
-    uncertain in it (``restore_settle.settle``) are appended to ``settled``. A target that is not
-    as ``found`` (before the undo backup) is not overwritten (#3535)."""
-    from . import restore_checks, restore_undo  # noqa: PLC0415 - as above
+    as ``NothingWritten`` (a ``KeyboardInterrupt`` is not wrapped). Only then are the staged files
+    swapped in (``restore_undo.swap_in``), each displaced file renamed aside and journalled; if a
+    swap fails, the journal is rolled back and the live files are what they were. A rollback that
+    itself fails is named in the ``BackupError``, with where each original was left. Directories
+    made for new targets stay; every absolute state directory the manifest declares is made last.
+    The ledger's rows go into the live file after the swaps (``restore_undo.put_rows``), and then
+    nothing is rolled back. The runs marked uncertain in it are appended to ``settled``. A target
+    that is not as ``found`` (before the undo backup) is not overwritten (#3535)."""
+    from . import migrate, restore_checks, restore_undo  # noqa: PLC0415 - as above
     staged: list[tuple[pathlib.Path, pathlib.Path]] = []
     ledgers: list[tuple[pathlib.Path, pathlib.Path]] = []
     undo: list[tuple[pathlib.Path, pathlib.Path | None]] = []
@@ -688,7 +687,7 @@ def _put_files(archive: pathlib.Path, manifest: dict, settled: list[dict],
                 raise BackupError(f"{archive}: lists more than one run ledger")
             for _, target in staged + ledgers:        # and again as each is swapped
                 restore_checks.require_same(target, target, found)
-            for tmp, target in ledgers:        # before any swap: a failure writes nothing
+            for tmp, target in ledgers:
                 settled += restore_undo.make_ready(tmp, target)
                 if not os.path.lexists(target):       # an empty one goes in like any other file
                     staged.append((_stage(io.BytesIO(), target), target))
@@ -696,6 +695,7 @@ def _put_files(archive: pathlib.Path, manifest: dict, settled: list[dict],
                     found.pop(pathlib.Path(f"{target}-wal"), None)
             restore_undo.require_links(staged)
             made = {tmp: restore_checks.as_found(tmp) for tmp, _ in staged}
+            marker = migrate.restoring()
         try:
             restore_undo.swap_in(staged, undo, found)
             restore_undo.require_untouched(undo, found)
@@ -707,6 +707,8 @@ def _put_files(archive: pathlib.Path, manifest: dict, settled: list[dict],
             if left:
                 raise BackupError(f"restore failed ({exc}) and could not be undone for: "
                                   + "; ".join(left)) from exc
+            if not committed:
+                migrate.put_back(marker)
             raise
     finally:
         for _, aside in undo if committed else ():

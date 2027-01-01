@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import os
 import pathlib
+import signal
 import sqlite3
 
 from .. import util
@@ -45,6 +46,21 @@ def put_new(staged: pathlib.Path, target: pathlib.Path) -> None:
         raise written_meanwhile(target) from None
 
 
+@contextlib.contextmanager
+def _ctrl_c_after():
+    """A Ctrl-C in the block, from where the block holds it back, is delivered at its end: what it
+    does and the note of it are one step. Restored to what it was, on any way out."""
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def _hold_ctrl_c() -> None:
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+
+
 def swap_in(staged: list[tuple[pathlib.Path, pathlib.Path]],
             undo: list[tuple[pathlib.Path, pathlib.Path | None]],
             found: dict | None = None) -> None:
@@ -52,8 +68,10 @@ def swap_in(staged: list[tuple[pathlib.Path, pathlib.Path]],
     displaces is renamed aside first, as ``(path, aside)``; a path that did not exist is ``(path,
     None)``. The staged file stays, for ``roll_back``."""
     for tmp, target in staged:
-        aside = util.set_aside(target, "pre-restore") if os.path.lexists(target) else None
-        undo.append((target, aside))
+        with _ctrl_c_after():
+            _hold_ctrl_c()
+            aside = util.set_aside(target, "pre-restore") if os.path.lexists(target) else None
+            undo.append((target, aside))
         if aside:
             require_same(target, aside, found)
         put_new(tmp, target)
@@ -102,8 +120,8 @@ def put_rows(staged: pathlib.Path, target: pathlib.Path, undo: list, found: dict
     not, stays on that file and under SQLite's own locks, so it can neither write to a deleted
     ledger nor put old pages in the restored one. Under the write lock, before anything is
     written, the ledger and the files set aside (``undo``) must be as ``found``. ``committed`` is
-    filled once the transaction can no longer be taken back; whatever is raised before leaves the
-    ledger as it was."""
+    filled when the transaction has committed; whatever is raised before leaves the ledger as it
+    was. A Ctrl-C from the last page on waits until both are done (#4109)."""
     from . import backup  # noqa: PLC0415 - it imports this module
     looked = []
 
@@ -118,6 +136,8 @@ def put_rows(staged: pathlib.Path, target: pathlib.Path, undo: list, found: dict
                     require_same(path, path, found, wal=path != target)
             require_untouched(undo, found)
         if remaining == 1:                 # the next step copies it, and commits
+            _hold_ctrl_c()
+        if status == sqlite3.SQLITE_DONE:
             committed.append(True)
     for folder in {path.parent for path, _ in undo}:       # their new names, before the commit
         _fsync_dir(folder)
@@ -125,11 +145,8 @@ def put_rows(staged: pathlib.Path, target: pathlib.Path, undo: list, found: dict
     with contextlib.closing(source), contextlib.closing(sqlite3.connect(
             f"{target.as_uri()}?mode=rw", uri=True, timeout=LOCK_WAIT_S)) as live:
         live.execute("PRAGMA synchronous=FULL")            # as the supervisor: a commit is on disk
-        try:
+        with _ctrl_c_after():
             source.backup(live, pages=1, progress=step)
-        except sqlite3.Error:
-            committed.clear()
-            raise
 
 
 def _take_out(tmp: pathlib.Path, target: pathlib.Path, made: tuple | None) -> bool:

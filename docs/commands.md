@@ -2186,7 +2186,9 @@ since: that one stays, and the message names where your original is. The run led
 rows are copied into the live file in one SQLite transaction, and once that commits nothing is put
 back. A restore that is stopped before it (killed, or a power loss) can leave the archive's files
 beside the old ledger: the install then stays paused, the watchdog says so with the command that
-finishes the restore, and `migrate` refuses until it has run. A run the archive caught in flight
+finishes the restore, and `migrate` refuses until it has run. One that stopped with nothing changed
+(before its first live write, or with everything put back) stays paused too, until you run it again
+or `migrate`, which ends the pause without it. A run the archive caught in flight
 (claimed, launching or running) is put back as uncertain, never to be replayed: it may have
 written to GitHub, a claimed one too (its worker may have launched it after the copy began). Each
 holds its seat, and nothing more runs in that seat, until you check what it wrote on GitHub and

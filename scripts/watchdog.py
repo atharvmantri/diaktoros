@@ -1321,7 +1321,7 @@ def notify_dead_migrate(held: dict) -> None:
     the directory under the old name, and the re-run would then refuse to move it."""
     from diaktoros.state import migrate
     outcome = (f"install paused — {migrate.describe(held)} (marker {migrate.marker_path()}; "
-               f"run `{migrate.finish(held)}`)")
+               f"run {migrate.finish(held)})")
     identity = migrate_identity(held)
     loops, _refused = config.readable_loops()
     for loop in loops:

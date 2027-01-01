@@ -800,7 +800,7 @@ def _restore_write(manifest: dict, archive: pathlib.Path, left: dict | None,
     if isinstance(manifest.get("migrating"), dict):
         migrate.keep_paused(manifest["migrating"])      # #1054: the pause these records need
         lines.append("restore: NOT FINISHED — the install is paused by the restored migration "
-                     f"marker; run `{migrate.finish(manifest['migrating'])}` to finish the move")
+                     f"marker; run {migrate.finish(manifest['migrating'])} to finish the move")
     if manifest.get("routes"):
         routes.restore_entries(manifest["routes"])
         lines.append(f"restore: {len(manifest['routes'])} route entr(ies) put back")
@@ -835,7 +835,7 @@ def cmd_restore(args) -> int:
     except (backup.BackupError, OSError, sqlite3.Error, config.ConfigError) as exc:
         left = migrate.migrating() or {}         # past the first live write: still paused
         print(f"cannot restore: {exc}" + ("; the install stays paused until you run "
-              f"`{migrate.finish(left)}`" if left.get("restore") else ""))
+              f"{migrate.finish(left)}" if left.get("restore") or left.get("untouched") else ""))
         return 2
 
 
@@ -860,7 +860,10 @@ def _restore_from(args, archive: pathlib.Path) -> int:
             return 2
         if args.dry_run:
             return _restore(args, manifest, archive)
-        with migrate.hold(restore=os.path.abspath(pathlib.Path(args.file).expanduser())) as left:
+        again = [os.path.abspath(pathlib.Path(args.file).expanduser())]       # what to run again
+        for folder in getattr(args, "allow_state_dir", None) or ():
+            again += ["--allow-state-dir", os.path.abspath(pathlib.Path(folder).expanduser())]
+        with migrate.hold(untouched=again) as left:
             try:
                 with backup.nothing_written():
                     refused = restore_checks.refusal(manifest, force=args.force)

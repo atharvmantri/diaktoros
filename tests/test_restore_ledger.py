@@ -7,8 +7,12 @@ processes: SQLite's locks do not show inside one.
 from __future__ import annotations
 
 import _home_guard  # noqa: F401  first import: temp HOME/HERMES_HOME (tests/_home_guard.py)
+import argparse
 import contextlib
+import json
 import os
+import re
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -20,7 +24,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_backup as tb  # noqa: E402
 import test_restore_undo_covers as covers  # noqa: E402
-from diaktoros import cli  # noqa: E402
+from diaktoros import cli, util  # noqa: E402
 from diaktoros.state import backup, migrate, restore_settle, restore_undo  # noqa: E402
 
 LIVE, SAVED = covers.LIVE, covers.SAVED
@@ -357,13 +361,13 @@ class Stopped(Ledger):
         self.live([2])
         self.again = f"`hermes dk restore {self.archive} --force`"
 
-    def killed(self) -> None:
+    def killed(self, **kw) -> None:
         """A restore in another process, killed (as by a power loss) before the rows go in."""
         pid = os.fork()
         if not pid:
             with mock.patch.object(restore_undo, "put_rows",
                                    lambda *a: os.kill(os.getpid(), signal.SIGKILL)):
-                self.restore()
+                self.restore(**kw)
             os._exit(1)
         self.assertEqual(os.waitpid(pid, 0)[1], signal.SIGKILL)
         self.assertEqual(self.queue.read_text(), SAVED)
@@ -453,27 +457,142 @@ class Stopped(Ledger):
         self.assertEqual((code, self.db.exists()), (2, False), text)
         self.assertNotIn("could not be undone", text)
 
-    def test_an_interrupt_once_the_rows_are_in_takes_nothing_back(self):
-        """Python hands it to the last call of the progress handler, after the commit."""
-        connect = sqlite3.connect
+    def test_an_interrupt_as_the_rows_go_in_leaves_all_old_or_all_new(self):
+        """#4109: a Ctrl-C at each moment around the last page and the commit. It was taken for
+        committed a little early: the archive's files stayed beside the old ledger."""
+        connect, real = sqlite3.connect, restore_undo.put_rows
+        last, done = (lambda status, left: left == 1), (lambda status, left: status == sqlite3.SQLITE_DONE)
+        for when, late, new in ((last, False, False), (last, True, True), (done, False, True),
+                                (done, True, True)):
+            class Interrupted(sqlite3.Connection):
+                def backup(self, target, *, progress, when=when, late=late, **kw):
+                    def step(status, left, total):
+                        if when(status, left) and not late:
+                            os.kill(os.getpid(), signal.SIGINT)
+                        progress(status, left, total)
+                        if when(status, left) and late:
+                            os.kill(os.getpid(), signal.SIGINT)
+                    super().backup(target, progress=step, **kw)
 
-        class Interrupted(sqlite3.Connection):
-            def backup(self, target, *, progress, **kw):
-                def step(status, *a):
-                    if status == sqlite3.SQLITE_DONE:
-                        raise KeyboardInterrupt
-                    progress(status, *a)
-                super().backup(target, progress=step, **kw)
-        real = restore_undo.put_rows
+            def put(*a, kind=Interrupted):
+                with mock.patch.object(sqlite3, "connect",
+                                       lambda *a, **kw: connect(*a, factory=kind, **kw)):
+                    real(*a)
+            with self.subTest(at="the commit" if when is done else "the last page", late=late):
+                self.live([2])
+                with mock.patch.object(restore_undo, "put_rows", put), \
+                        self.assertRaises(KeyboardInterrupt):
+                    self.restore()
+                self.assert_is(*(([1], SAVED) if new else ([2], LIVE)))
+                self.assertEqual(bool(migrate.migrating()["restore"]), new)
+                self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, ()), set())
 
-        def put(*a):
-            with mock.patch.object(sqlite3, "connect",
-                                   lambda *a, **kw: connect(*a, factory=Interrupted, **kw)):
-                real(*a)
-        with mock.patch.object(restore_undo, "put_rows", put), self.assertRaises(KeyboardInterrupt):
-            self.restore()
-        self.assert_is([1], SAVED)
-        self.assertIsNotNone(migrate.paused())
+    def test_the_command_that_finishes_it_allows_the_directories_this_one_was_allowed(self):
+        """#4110: a loop's state directory outside the home."""
+        away = self.root / "away dir"
+        self.state.rename(away)
+        self.config.write_text(json.dumps({**json.loads(self.config.read_text()),
+                                           "state_dir": str(away)}))
+        self.state, self.queue = away, away / "queue.json"
+        self.queue.write_text(SAVED)
+        self.save([1])
+        self.live([2])
+        self.killed(allow_state_dir=[str(away)])
+        [command] = re.findall("`(hermes dk restore .*?)`", migrate.describe(migrate.paused()))
+        parser = argparse.ArgumentParser()
+        cli.lifecycle.add_restore(parser.add_subparsers())
+        args = parser.parse_args(shlex.split(command)[2:])
+        self.assertEqual(args.allow_state_dir, [str(away)])
+        code, text = self.restore(args.file, allow_state_dir=args.allow_state_dir)
+        self.assertEqual((code, migrate.paused()), (0, None), text)
+
+
+class NothingChanged(Ledger):
+    """Review of #4108, F1: a restore that stops with the live install as it was keeps the pause,
+    as any, but it need not be finished to end it."""
+
+    def setUp(self):
+        super().setUp()
+        self.save([1])
+        self.live([2])
+        self.before = self.unchanged()
+
+    def unchanged(self) -> dict:
+        now = self.install()
+        for path in (*self.undo_archives(), migrate.marker_path(), f"{self.db}-wal", f"{self.db}-shm"):
+            now.pop(str(path), None)             # a read makes the last two, with nothing in them
+        return now
+
+    def stop(self, where, name, error) -> None:
+        with mock.patch.object(where, name, side_effect=error):
+            try:
+                code, text = self.restore()
+                self.assertEqual(code, 2, text)
+                self.said = text
+            except KeyboardInterrupt:
+                self.said = migrate.describe(migrate.paused())
+
+    def assert_migrate_ends_the_pause(self) -> None:
+        self.assertIn(f"run `hermes dk restore {self.archive} --force`, or `hermes dk migrate` to go "
+                      "on without it", self.said)
+        self.assertNotIn("some files", migrate.describe(migrate.paused()))
+        self.archive.unlink()                    # also with no archive left to put back
+        with mock.patch.object(cli.lifecycle, "_migrate", return_value=0):
+            code, text = self.run_cmd(cli.cmd_migrate, dry_run=False)
+        self.assertEqual((code, migrate.paused()), (0, None), text)
+        self.assertEqual(self.unchanged() == self.before, True)      # a diff would be megabytes
+        self.assert_is([2], LIVE)
+
+    def test_stopped_in_its_reads_or_its_own_backup_or_put_back_whole(self):
+        for where, name, error in (
+                (backup, "verify", KeyboardInterrupt), (backup, "create", KeyboardInterrupt),
+                (restore_undo, "make_ready", KeyboardInterrupt),
+                (restore_undo, "put_rows", KeyboardInterrupt),
+                (restore_undo, "put_rows", OSError(28, "No space left on device"))):
+            with self.subTest(name, error=error):
+                self.save([1])
+                self.live([2])
+                self.before = self.unchanged()
+                self.stop(where, name, error)
+                self.assert_migrate_ends_the_pause()
+
+    def test_a_ctrl_c_as_a_live_file_is_set_aside_puts_it_back(self):
+        """It came before the move was noted, and left the install without that file."""
+        real = util.set_aside
+
+        def then(*a):
+            aside = real(*a)
+            os.kill(os.getpid(), signal.SIGINT)
+            return aside
+        self.stop(util, "set_aside", then)
+        self.assert_migrate_ends_the_pause()
+
+    def test_what_could_not_be_put_back_has_to_be_finished(self):
+        with mock.patch.object(restore_undo, "roll_back", return_value=["queue.json"]):
+            self.stop(restore_undo, "put_rows", OSError(28, "No space left on device"))
+        self.assertIn(f"stays paused until you run `hermes dk restore {self.archive} --force`\n",
+                      self.said)
+        self.assertEqual(self.run_cmd(cli.cmd_migrate, dry_run=False)[0], 2)
+
+    def test_a_restore_left_half_done_before_it_is_still_to_be_finished(self):
+        """Stopped early, or refused: the marker goes on naming the one before."""
+        first = {"pid": 1, "started": 1, "restore": ["/first.tar.gz"]}
+        for stop in ((backup, "verify", KeyboardInterrupt), (backup, "verify", OSError(5, "I/O error")),
+                     (restore_undo, "put_rows", KeyboardInterrupt)):
+            with self.subTest(stop):
+                migrate.rewrite(first)
+                self.stop(*stop)
+                self.assertIn("`hermes dk restore /first.tar.gz --force` to finish it",
+                              migrate.describe(migrate.paused()))
+                self.assertEqual(self.run_cmd(cli.cmd_migrate, dry_run=False)[0], 2)
+
+    def test_a_marker_an_archive_brings_names_no_directory_to_allow(self):
+        """An archive is input from outside: what it says to run asks for that again."""
+        for half, said in ((["/a b.tar.gz", "--allow-state-dir", "/x"], "`hermes dk restore '/a b.tar.gz' --force`"),
+                           (7, "`hermes dk migrate`"), ("/a", "`hermes dk migrate`")):
+            with self.subTest(half):
+                migrate.keep_paused({"pid": 1, "started": 1, "restore": half})
+                self.assertEqual(migrate.finish(migrate.migrating()), said)
 
 
 if __name__ == "__main__":

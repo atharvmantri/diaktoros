@@ -242,17 +242,21 @@ def dead(info: dict | None) -> bool:
 
 
 def finish(info: dict) -> str:
-    """The command that ends the pause of a marker whose holder died: ``migrate``, or the
-    ``restore`` it names, since ``migrate`` would lift the pause over a half-restored install."""
-    archive = info.get("restore")
-    return f"hermes dk restore {shlex.quote(str(archive))} --force" if archive else "hermes dk migrate"
+    """What ends the pause of a marker whose holder died: ``migrate``; or only the ``restore`` it
+    names, since ``migrate`` would lift the pause over a half-restored install; or either, for a
+    restore that stopped with nothing changed (``untouched``)."""
+    run, half = info.get("restore") or info.get("untouched"), info.get("restore")
+    if not isinstance(run, list):
+        return "`hermes dk migrate`"
+    again = f"`{shlex.join(['hermes', 'dk', 'restore', *map(str, run), '--force'])}`"
+    return again if half else f"{again}, or `hermes dk migrate` to go on without it"
 
 
 def half_restored(info: dict) -> str:
     """What a restore that stopped may have left, and what to do next (#3842)."""
     return (f"a restore (pid {info.get('pid')}) did not finish: some files may be the archive's "
             "and others, such as the run ledger, from before it. Run "
-            f"`{finish(info)}` to finish it, or restore the pre-restore backup it made to undo it")
+            f"{finish(info)} to finish it, or restore the pre-restore backup it made to undo it")
 
 
 def describe(info: dict | None) -> str:
@@ -267,18 +271,21 @@ def describe(info: dict | None) -> str:
     if info.get("backup"):
         return f"a backup is copying the install (pid {info.get('pid')}, since {when})"
     if not dead(info):
-        return (f"`{'restore' if info.get('restore') else 'migrate'}` is running "
+        return (f"`{'restore' if info.get('restore') or info.get('untouched') else 'migrate'}` is running "
                 f"(pid {info.get('pid')}, since {when})")
     if info.get("restore"):
         return half_restored(info)
+    if info.get("untouched"):
+        return f"a restore (pid {info.get('pid')}) stopped with nothing changed: run {finish(info)}"
     return (f"a `migrate` started {when} did not finish (pid {info.get('pid')} is gone): its "
             "records may be half moved — run `migrate` again to finish it")
 
 
 @contextlib.contextmanager
-def hold(**facts):
+def hold(untouched: list[str] | None = None):
     """Hold the marker for one migration; yields what an interrupted one left, if anything.
-    ``facts`` go in the marker: ``restore``, the archive a restore puts back."""
+    ``untouched``: a restore's arguments, its archive first, which the marker has under that name
+    until ``restoring``. A half-done restore that was left stays named beside it."""
     path = marker_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, owned = os.open(lock_path(), os.O_CREAT | os.O_RDWR, 0o600), False
@@ -298,7 +305,8 @@ def hold(**facts):
                 os.link(path, kept)
             except OSError:
                 atomic_write(kept, path.read_bytes())
-        mine = {"pid": os.getpid(), "started": time.time(), **facts}
+        mine = {"pid": os.getpid(), "started": time.time(), "untouched": untouched,
+                "restore": (left or {}).get("restore")}
         state_mod._atomic_write(path, mine)
         yield left
         # Only a normal exit clears the marker (#766): an exception (KeyboardInterrupt too) may
@@ -306,13 +314,35 @@ def hold(**facts):
         # until a re-run finishes. Callers refuse before any write by returning, not raising.
         # A marker that is no longer the one written here was put back by ``keep_paused`` (a
         # restore of an archive taken mid-migration, #1054) or ``keep_left``: it stays.
-        if migrating() == mine:
+        now = migrating() or {}
+        if all(now.get(key) == mine[key] for key in ("pid", "started")):
             path.unlink(missing_ok=True)
     finally:
         if owned:                          # only the holder's: a refused one leaves it alone
             with contextlib.suppress(OSError):
                 _kept_path().unlink(missing_ok=True)
         os.close(fd)
+
+
+def restoring() -> dict | None:
+    """A restore's first live write is next: from here its marker names it under ``restore``, as
+    the one to finish. Returns the marker as it was, for ``put_back``."""
+    info = migrating()
+    if info and info.get("untouched"):
+        rewrite({**info, "restore": info["untouched"], "untouched": None})
+    return info
+
+
+def put_back(info: dict | None) -> None:
+    """Every live file is as it was before ``restoring``, and so is its marker, ``info``. One that
+    cannot be written goes on asking for the restore."""
+    if info is not None:
+        with contextlib.suppress(OSError):
+            rewrite(info)
+
+
+def rewrite(info: dict) -> None:
+    state_mod._atomic_write(marker_path(), info)
 
 
 def _kept_path() -> pathlib.Path:
@@ -339,9 +369,11 @@ def snapshot_refusal() -> str:
 def keep_paused(info: dict) -> None:
     """Put the marker back after restoring an archive taken mid-migration (#1054), so the
     install stays paused until ``finish``'s command runs. ``hold`` leaves a marker it did not
-    write in place when it exits."""
-    state_mod._atomic_write(marker_path(), {"pid": info.get("pid"), "started": info.get("started"),
-                                            "restore": info.get("restore"), "restored": time.time()})
+    write in place when it exits. Of a half-done restore only the archive is taken over: which
+    directories outside the home it may write is asked again, since an archive says this one."""
+    half = info.get("restore")
+    rewrite({"pid": info.get("pid"), "started": info.get("started"), "restored": time.time(),
+             "restore": half[:1] if isinstance(half, list) else None})
 
 
 def keep_left(left: dict | None) -> None:

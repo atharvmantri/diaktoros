@@ -191,7 +191,7 @@ class Paused(fg.Base):
     def test_a_dead_restores_notice_names_the_restore_to_run_and_not_migrate(self):
         # #3842: ``migrate`` would lift the pause over a half-restored install.
         (self.root / "state").mkdir(exist_ok=True)
-        migrate.marker_path().write_text(json.dumps({"pid": 1, "started": 1, "restore": "/b.gz"}))
+        migrate.marker_path().write_text(json.dumps({"pid": 1, "started": 1, "restore": ["/b.gz"]}))
         with mock.patch.object(watchdog.observer, "notify") as notify:
             out = self.sweep()
         for said in (out, notify.call_args.kwargs["outcome"]):
