@@ -211,19 +211,6 @@ def _effective_reviews(loop: dict, st: state_mod.LoopState, number: int, head: s
     return reviews
 
 
-def _ruling_wait(loop: dict, st: state_mod.LoopState, number: int, head: str) -> str:
-    """What a held head waits for: the ruling, or (once it has ruled) the operator or the fixer."""
-    from diaktoros import ruled_approval, ruled_round
-    verdict = ruled_approval.ruled_verdict(loop, st.breach_get(number), number, head)
-    if not verdict:
-        return f"it waits for the ruling (or merge {loop['base']} into the branch by hand)"
-    standing = ruled_round.standing(loop, number, head) if verdict == "REJECT" else None
-    if standing and standing[0] == "fixer":
-        return f"the ruling was REJECT and the fixer's turn is next; it then merges {loop['base']}"
-    return (f"the ruling was {verdict} but it does not release the turn; merging {loop['base']} "
-            "into the branch is the operator's")
-
-
 def _queue_turn(loop: dict, st: state_mod.LoopState, number: int, head: str, base_sha: str) -> str:
     """Queue the resolving fixer turn for a conflicted head (#303 stage 3), or say why it waits.
 
@@ -245,8 +232,11 @@ def _queue_turn(loop: dict, st: state_mod.LoopState, number: int, head: str, bas
     if ruled_approval.awaits_ruling(loop, st.breach_get(number), number, head,
                                     lambda: _effective_reviews(loop, st, number, head)):
         log(f"#{number} @ {head[:7]} conflict turn not queued: escalated to adjudication")
-        return (f"escalated to adjudication at {head[:7]}, so no conflict turn is queued; "
-                + _ruling_wait(loop, st, number, head))
+        base = loop["base"]
+        return (f"escalated to adjudication at {head[:7]}, so no conflict turn is queued: the fixer "
+                f"merges {base} in only once the ruling accepts this head and it is approved. After "
+                f"any other ruling, merge {base} into the branch by hand, unless the ruling sends it "
+                "back to the fixer")
     from diaktoros.run_supervisor import CONFLICT_KEY
     try:
         outcome = gate.enqueue_isolated(loop, "fixer", number, head,

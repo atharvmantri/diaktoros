@@ -259,25 +259,40 @@ class Sweep(Behind):
         enqueue.assert_called_once()
         self.assertEqual(said, "")
 
+    def notice_ok(self, said):
+        """The one notice that is true after every ruling (``watch_conflicts._queue_turn``)."""
+        self.assertTrue(said.startswith(f"escalated to adjudication at {self.head[:7]}, so no "
+                                        "conflict turn is queued: the fixer merges main in only once "
+                                        "the ruling accepts this head and it is approved."), said)
+        self.assertIn("After any other ruling, merge main into the branch by hand, unless the "
+                      "ruling sends it back to the fixer", said)
+
     def test_an_approval_the_retarget_filter_drops_queues_nothing(self):
         rule(tbm.REPO, self.head)
-        stale = [self.reviews[0], {**self.reviews[1], "state": "DISMISSED"}]
-        said, enqueue = self.queue(stale)
+        # A same-head retarget hold (#3630) lists the approval as old, so effective_reviews drops it.
+        self.st.transition_set(7, {"head": self.head, "from_base": "main",
+                                   "observed_stacked_head": "d" * 40, "at": time.time(),
+                                   "old_review_ids": [21]})
+        said, enqueue = self.queue(self.reviews)
         enqueue.assert_not_called()
-        self.assertIn("ruling was ACCEPT", said)
-        self.assertIn("operator's", said)
+        self.notice_ok(said)
 
     def test_a_reject_is_named_and_the_merge_is_the_operators(self):
         rule(tbm.REPO, self.head, "REJECT")
         said, enqueue = self.queue(self.reviews)
         enqueue.assert_not_called()
-        self.assertIn("ruling was REJECT", said)
-        self.assertNotIn("waits for the ruling", said)
+        self.notice_ok(said)
+
+    def test_an_accept_nobody_approved_is_held_with_the_same_notice(self):
+        rule(tbm.REPO, self.head)
+        said, enqueue = self.queue([tbm.approval(self.head, state="DISMISSED")])
+        enqueue.assert_not_called()
+        self.notice_ok(said)
 
     def test_no_ruling_yet_waits_for_it(self):
         said, enqueue = self.queue(self.reviews)
         enqueue.assert_not_called()
-        self.assertIn("waits for the ruling", said)
+        self.notice_ok(said)
 
 
 if __name__ == "__main__":

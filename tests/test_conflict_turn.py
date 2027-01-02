@@ -155,7 +155,8 @@ class Sequence(Claim):
         queued.assert_not_called()
         next_turn = notified.call_args.kwargs["next_turn"]
         self.assertIn("escalated to adjudication", next_turn)
-        self.assertIn("waits for the ruling", next_turn)
+        self.assertIn("the fixer merges", next_turn)
+        self.assertIn("ruling accepts this head and it is approved", next_turn)
         self.assertNotIn("the fixer will try to merge", next_turn)
 
         with mock.patch.object(ruled_approval, "awaits_ruling", return_value=False):

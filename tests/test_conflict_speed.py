@@ -141,7 +141,8 @@ class WaitsForTheFix(Detection):
                   "escalated": {"by": "operator", "why": "x"}}
         self.assertTrue(gate.escalated(marker, fg.HEAD))
         self.scan([fg.verdict()], marker=marker).assert_not_called()   # #3966: nothing queued
-        self.assertIn("waits for the ruling", self.conflict_notice())
+        self.assertIn("so no conflict turn is queued: the fixer merges main in only once the ruling "
+                      "accepts this head and it is approved", self.conflict_notice())
 
     def test_unreadable_reviews_wait_for_a_later_sweep(self):
         self.scan(None).assert_not_called()       # gh.reviews answered None: unread
