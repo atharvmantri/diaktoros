@@ -112,8 +112,10 @@ def _fit(staged: pathlib.Path, target: pathlib.Path) -> None:
                 con.execute(f"PRAGMA page_size={size}")
                 con.execute("VACUUM")
         if con.execute("PRAGMA page_count").fetchone() == (1,):    # no table: two pages at least,
-            con.execute("CREATE TABLE t (x)")                      # so that ``put_rows`` looks
-            con.execute("DROP TABLE t")                            # before it commits
+            con.execute("PRAGMA auto_vacuum=NONE")                 # so that ``put_rows`` looks
+            con.execute("VACUUM")                                  # before it commits; FULL would
+            con.execute("CREATE TABLE t (x)")                      # cut the second one off (#4116)
+            con.execute("DROP TABLE t")
 
 
 def put_rows(staged: pathlib.Path, target: pathlib.Path, undo: list, found: dict | None,

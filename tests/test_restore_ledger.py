@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -282,19 +283,53 @@ class TheCopy(Ledger):
         self.assertEqual((code, levels), (0, [(2, True)]), text)
 
     def test_an_archive_of_a_ledger_without_a_table_is_looked_at_before_its_commit(self):
-        """Its one page would be copied and committed in one step."""
-        self.sql(*(f"DROP TABLE {name}" for name, in self.sql(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")),
-            "PRAGMA journal_mode=WAL", "VACUUM")
-        self.assertEqual(self.sql("PRAGMA page_count"), [(1,)])
-        backup.create(self.archive)
-        self.sql("CREATE TABLE late (x)")
-        self.live([1])
+        """Its one page would be copied and committed in one step. ``auto_vacuum=FULL`` cut it back
+        to one (#4116): the live rows went, and the restore said that nothing had changed."""
         real = restore_undo.put_rows
-        with mock.patch.object(restore_undo, "put_rows", lambda *a: (self.sql(INSERT), real(*a))):
+        for auto in ("NONE", "FULL", "INCREMENTAL"):
+            with self.subTest(auto):
+                self.sql(*(f"DROP TABLE {name}" for name, in self.sql(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")),
+                    "PRAGMA journal_mode=WAL", f"PRAGMA auto_vacuum={auto}", "VACUUM")
+                self.assertEqual(self.sql("PRAGMA page_count"), [(1,)])
+                self.archive.unlink(missing_ok=True)
+                backup.create(self.archive)
+                self.sql("CREATE TABLE late (x)")
+                self.live([1])
+                with mock.patch.object(restore_undo, "put_rows",
+                                       lambda *a: (self.sql(INSERT), real(*a))):
+                    code, text = self.restore()
+                self.assertEqual(code, 2, text)
+                self.assert_is([1, 99], LIVE)
+                code, text = self.restore()
+                self.assertEqual((code, self.sql("SELECT name FROM sqlite_master")), (0, []), text)
+
+    def test_what_undoes_it_and_new_directories_are_on_disk_when_the_rows_are_committed(self):
+        """#4117: after a power loss the rows are the archive's for good, so the one copy of the
+        old ones has to be there, and so has each directory that was made on the way."""
+        self.save([1])
+        self.live([2])
+        shutil.rmtree(self.state.parent)
+        shutil.rmtree(backup.backups_dir(), ignore_errors=True)
+        sync, synced, real = os.fsync, set(), restore_undo.put_rows
+
+        def at(path):
+            seen = os.stat(path)
+            return seen.st_dev, seen.st_ino
+
+        def fsync(fd):
+            synced.add(at(fd))
+            sync(fd)
+
+        def put(*a):
+            for path in (*self.undo_archives(), backup.backups_dir(), self.home, self.home / "state",
+                         self.state.parent):         # ``put_rows`` itself syncs the last one
+                self.assertIn(at(path), synced, path)
+            real(*a)
+        with mock.patch.object(os, "fsync", fsync), mock.patch.object(restore_undo, "put_rows", put):
             code, text = self.restore()
-        self.assertEqual(code, 2, text)
-        self.assert_is([1, 99], LIVE)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(len(self.undo_archives()), 1)
 
     def test_an_archive_that_lists_two_ledgers_is_refused(self):
         good = self.root / "good.tar.gz"

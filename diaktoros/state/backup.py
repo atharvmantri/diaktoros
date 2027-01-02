@@ -65,6 +65,7 @@ from . import backup_limits, backup_reads, backup_walk
 from .ledger import read_only
 from ..config import credentials
 from ..config import install_marker
+from ..gate.failures import _fsync_dir
 from .. import config, route_intent, run_supervisor, token_store, util
 
 VERSION = 1
@@ -291,6 +292,15 @@ def token_paths(loop: dict) -> dict[str, str]:
     return {str(login): str(path) for login, path in config.credentials_map(loop).items() if path}
 
 
+def _make_dirs(folder: pathlib.Path) -> None:
+    """Make ``folder`` and its missing parents, each new name synced to disk: what a restore puts
+    there is still to be found after a power loss (#4117)."""
+    if not folder.is_dir():
+        _make_dirs(folder.parent)
+        folder.mkdir(exist_ok=True)
+        _fsync_dir(folder.parent)
+
+
 def _open_new(out: pathlib.Path, chosen: bool) -> tuple[int, pathlib.Path]:
     """Create the archive file exclusively (0600) and return ``(fd, path)``. A default name that
     another run took after ``default_out`` looked is re-picked, up to ``_DEFAULT_TRIES`` times; an
@@ -490,7 +500,7 @@ def _write(out: pathlib.Path, chosen: bool, half_moved: dict | None,
         manifest = _manifest(loops, skipped, half_moved)
     ledger = run_supervisor.production_ledger()     # examined before an archive exists
     has_ledger = stat.S_ISREG(backup_walk.kind(ledger, BackupError, follow=True) or 0)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    _make_dirs(out.parent)
     fd, out = _open_new(out, chosen)
     try:
         # ``closefd=False``: the lock is on ``fd`` and must outlive the stream (see ``using``).
@@ -510,6 +520,8 @@ def _write(out: pathlib.Path, chosen: bool, half_moved: dict | None,
             info.size, info.mtime, info.mode = len(raw), int(time.time()), 0o600
             tar.addfile(info, io.BytesIO(raw))
         os.chmod(out, 0o600)           # still locked: no other run's prune can take it from here
+        os.fsync(fd)                   # whole on disk before a restore overwrites what it holds
+        _fsync_dir(out.parent)
     except BaseException:
         try:
             out.unlink(missing_ok=True)
@@ -621,7 +633,7 @@ def _stage(data, target: pathlib.Path) -> pathlib.Path:
     The file is new, 0600 and of an unpredictable name (``mkstemp``): nothing that was there, a
     planted symlink included, is written through or reused (#3536). Nothing live is touched: ``put_files`` swaps the staged
     files in only once every member has been read and written."""
-    target.parent.mkdir(parents=True, exist_ok=True)
+    _make_dirs(target.parent)
     fd, name = tempfile.mkstemp(prefix=util.prefix_beside(target, "restore"), dir=target.parent)
     tmp = pathlib.Path(name)
     try:
