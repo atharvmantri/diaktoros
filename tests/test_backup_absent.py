@@ -362,7 +362,7 @@ class LockFile(Fixture):
         empty, full = self.state / "state.lock", self.state / "sweep.lock"
         empty.touch()
         full.write_text("data")
-        self.assertIn(full.name, backup._LOCK_NAMES)
+        self.assertIn(full.name, backup._load_writers())
         out = self.root / "b.tar.gz"
         backup.create(out)
         self.assertIn(str(full), self.archived(out))
