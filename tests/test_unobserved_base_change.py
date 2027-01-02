@@ -136,6 +136,7 @@ class MovedDuringARefresh(unittest.TestCase):
         self.fix, self.edited = self.pr.fix, self.pr.edited
         self.fix.loop["merge_check"] = "on"
         self.posted, self.when_posting, self.when_reading = [], None, None
+        self.reviewed_since = False
 
     def api(self, _loop, _path, method="GET", body=None, login=None):
         hook, self.when_posting = self.when_posting, None
@@ -145,11 +146,13 @@ class MovedDuringARefresh(unittest.TestCase):
         return {"context": merge_check.NAME}
 
     def collect(self, *_args):
-        """What the refresh reads: a PR that nothing holds, as it was before the move."""
+        """What the refresh reads: a PR that nothing holds, as it was when the read began. One
+        read after the move waits for its fresh review."""
+        held = self.pr.hold() and not self.reviewed_since
         hook, self.when_reading = self.when_reading, None
         if hook:
             hook()
-        return [self.fix.child], {184: []}, ""
+        return [self.fix.child], {184: [(merge_check.PENDING, "a fresh review")] if held else []}, ""
 
     def refresh(self):
         merge_check.refresh(self.fix.loop, self.fix.st)
@@ -206,6 +209,20 @@ class MovedDuringARefresh(unittest.TestCase):
             return real(*args)
         with mock.patch.object(merge_check, "_digest", digest):
             self.refresh()
+        self.assertEqual(self.posted, ["success", "pending"])
+
+    def test_so_does_one_while_a_refresh_that_posts_nothing_holds_the_pr(self):
+        # Another refresh posted its success meanwhile, so this one leaves it (#4030); the move
+        # comes while it still holds the PR, and the gate leaves the taking back to it.
+        self.when_reading, real = self.refresh, merge_check._decides
+
+        def decides(*args):
+            answer = real(*args)
+            if not answer:
+                self.edited()
+            return answer
+        with mock.patch.object(merge_check, "_decides", decides):
+            merge_check.refresh(self.fix.loop, self.fix.st, again=0)
         self.assertEqual(self.posted, ["success", "pending"])
 
     def test_so_does_one_while_another_prs_writer_holds_the_only_lock(self):
@@ -281,6 +298,7 @@ class MovedDuringARefresh(unittest.TestCase):
         self.refresh()                              # reads that began after the event
         self.assertEqual(self.posted, ["pending"])
         self.edited()                               # run again, and read this time
+        self.reviewed_since = True
         self.refresh()                              # the fresh review approved since
         self.assertEqual(self.posted, ["pending", "success"])
 

@@ -251,7 +251,13 @@ def section(loop: dict, state: ci.CIState, names: list[str]) -> str:
     return "\n".join(out)
 
 
-TEST_PATH = re.compile(r"(^|/)(tests?|spec)/|(^|/)test_[^/]+$|_test\.[A-Za-z]+$|\.spec\.[A-Za-z]+$")
+TEST_PATH = re.compile(
+    r"(^|/)(tests?|spec|__tests__)/"
+    r"|(^|/)(test_[^/]+|conftest\.py)$"
+    r"|_test\.[A-Za-z]+$"
+    r"|\.(?:test|spec)\.[A-Za-z]+$"
+    r"|Test\.(?:java|kt|scala)$"
+)
 HISTORY_MAX = 10
 FILES_MAX = 10          # test files named per CI-fix commit; the rest are counted
 PATCH_MAX = 6000        # characters of one test file's patch, as kept and shown (#3955)
@@ -296,11 +302,12 @@ def _commit_tests(loop: dict, sha: str) -> list[dict] | None:
     """The test files commit ``sha`` changed (``_test_file``), one moved out of the tests too; None
     when its files could not be read. Read once per process per commit (a commit is immutable).
     Kept under its own key: an entry from before patches were kept (``commit-tests``) has none,
-    and must not read as "GitHub gave no patch" (#3955)."""
+    and must not read as "GitHub gave no patch" (#3955). The pattern is part of the key: an answer
+    filtered by an older ``TEST_PATH`` must be read again (#3968)."""
     key = (str(loop["repo"]), sha)
     if key in _TESTS_SEEN:
         return _TESTS_SEEN[key]
-    stored = ci_cache.load(loop, "commit-test-patches", sha)
+    stored = ci_cache.load(loop, "commit-test-patches", TEST_PATH.pattern, sha)
     if stored and isinstance(stored.get("tests"), list) \
             and all(isinstance(t, dict) and isinstance(t.get("line"), str)
                     and isinstance(t.get("patch"), str | None) for t in stored["tests"]):
@@ -311,7 +318,7 @@ def _commit_tests(loop: dict, sha: str) -> list[dict] | None:
         return None
     tests = [_test_file(f) for f in files if isinstance(f, dict) and any(
         TEST_PATH.search(str(f.get(name) or "")) for name in ("filename", "previous_filename"))]
-    ci_cache.save(loop, "commit-test-patches", sha, value={"tests": tests})
+    ci_cache.save(loop, "commit-test-patches", TEST_PATH.pattern, sha, value={"tests": tests})
     return _remember(key, tests)
 
 
@@ -359,7 +366,8 @@ def fix_history(loop: dict, number: int, db=None) -> str:
     if not isinstance(commits, list):
         return head + "(the CI-fix commits could not be read: check the test changes in the diff)"
     out, room = [], PATCHES_MAX
-    for fixed in pushed[-HISTORY_MAX:]:
+    # Spend the patch budget newest-first so the latest unreviewed fix always fits.
+    for fixed in reversed(pushed[-HISTORY_MAX:]):
         made = [c for c in commits if isinstance(c, dict)
                 and fixed in [p.get("sha") for p in c.get("parents") or [] if isinstance(p, dict)]]
         if not made:
@@ -373,6 +381,7 @@ def fix_history(loop: dict, number: int, db=None) -> str:
         shown, room = _patches(tests, room)
         out.append(f"- `{sha[:7]}` (CI fix of `{fixed[:7]}`): "
                    + (f"test files changed:\n{shown}" if tests else "no test files changed"))
+    out.reverse()
     return head + "\n".join(out)
 
 

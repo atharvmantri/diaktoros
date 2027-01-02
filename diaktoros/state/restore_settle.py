@@ -20,10 +20,13 @@ launch intent (a claim snapshotted before its launch): ``restored`` lets ``recon
 operator's word for it there (F5), as it does for a run with no PID.
 
 ``queued_but_finished`` is the one cross-file mismatch ``restore`` lists: a restored queue entry
-at a head the ledger already finished a run for. A broader cross-check is #3173.
+at a head the ledger already finished a run for. No other needs a check (#3173): a backup snapshots
+the ledger before it reads the files, so what a running turn writes meanwhile is in the files and
+not in the ledger, where that turn is still in flight, and is settled and named here.
 """
 from __future__ import annotations
 
+import contextlib
 import pathlib
 import sqlite3
 import time
@@ -158,6 +161,22 @@ def settled_lines(settled: list[dict], lines: list[str]) -> list[dict]:
                      f"taken: now uncertain and holding its seat.{tried} Check what it wrote on "
                      f"GitHub{native}, then: " + operator_commands.reconcile(db, run["id"]))
     return list(settled)
+
+
+def to_reconcile() -> str:
+    """A line with its command for each uncertain run in the live ledger, which a restore waits
+    for: one that was stopped after its commit never printed its own (``settled_lines``, #4113)."""
+    from .. import config, operator_commands
+    from .ledger import read_only
+    db, native = config.host_path("ledger"), operator_commands.native_step()
+    try:
+        with contextlib.closing(read_only(db)) as con:
+            runs = con.execute("SELECT id, repo, pr, seat FROM runs WHERE state='uncertain' "
+                               "ORDER BY created").fetchall()
+    except sqlite3.Error:
+        return ""
+    return "".join(f"\n  run {run} for {repo}#{pr} ({seat}): check what it wrote on GitHub{native}, "
+                   f"then: {operator_commands.reconcile(db, run)}" for run, repo, pr, seat in runs)
 
 
 def held_warning(held: list[dict]) -> list[str]:

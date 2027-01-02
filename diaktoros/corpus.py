@@ -166,7 +166,7 @@ def live_review(loop: dict, settings: dict, reviewer, timeout: int):
         change = pr_change(loop, row)
         # A first look: no earlier verdict or answer, so the prompt says round 1 and the replay
         # cannot "catch" a finding by repeating it.
-        prompt = isolated_prompt(loop, row, [], change=change)
+        prompt = isolated_prompt(loop, row, [], change=change, first_look=True)
         scope = broker_ipc.RunScope(loop["repo"], number, head, "reviewer", pr["head"]["ref"])
         observed: dict = {}
         trusted_turn.run_turn(loop, scope, **runtime_detect.turn_paths(settings),

@@ -316,16 +316,22 @@ def summary(since: float) -> dict:
                 hour, login, method, path, result, calls = row
                 if int(hour) < start:
                     continue
-                entry = logins.setdefault(str(login), _empty())
-                entry[str(result)] = entry.get(str(result), 0) + int(calls)
-                key = (str(login), str(method), str(path), str(result))
-                paths[key] = paths.get(key, 0) + int(calls)
+                n_calls = int(calls)
+                login_s, method_s, path_s, result_s = (
+                    str(login), str(method), str(path), str(result),
+                )
+                if result_s not in OUTCOMES:
+                    continue  # an outcome the program never writes: not the entry's own keys (#4060)
+                entry = logins.setdefault(login_s, _empty())
+                entry[result_s] = entry.get(result_s, 0) + n_calls
+                key = (login_s, method_s, path_s, result_s)
+                paths[key] = paths.get(key, 0) + n_calls
                 by = entry.setdefault("callers", {}).setdefault(
                     program, {"processes": 0, "calls": 0, "spent": 0})
-                by["calls"] += int(calls)
-                by["spent"] += int(calls) if str(result) == "spent" else 0
-                if str(login) not in counted:
-                    counted.add(str(login))
+                by["calls"] += n_calls
+                by["spent"] += n_calls if result_s == "spent" else 0
+                if login_s not in counted:
+                    counted.add(login_s)
                     by["processes"] += 1
             except (TypeError, ValueError, OverflowError):
                 continue

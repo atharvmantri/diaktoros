@@ -105,13 +105,13 @@ class ReadBackFirst(tb.Verify):
         damaged, good = self.damaged_trailer(cut=6), self.root / "good.tar.gz"
         real, seen = backup.verify, []
 
-        def verify(archive):
+        def verify(archive, **how):
             """The restore reads its own copy: in a private directory, with the given bytes."""
             seen.append(archive)
             self.assertEqual(archive.parent.parent, scratch)
             self.assertEqual(stat.S_IMODE(archive.parent.stat().st_mode), 0o700)
             self.assertEqual(archive.read_bytes(), given.read_bytes())
-            return real(archive)
+            return real(archive, **how)
         full = mock.patch.object(backup, "_stage", side_effect=OSError(28, "No space left on device"))
         for case, given, dry, failing, want in (
                 ("previewed", good, True, contextlib.nullcontext(), 0),

@@ -13,6 +13,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tarfile
 import tempfile
@@ -111,7 +112,7 @@ class LinkedStateDirectory(Fixture):
         outside = self.root / "system"
         (outside / "real").mkdir(parents=True)
         (outside / "sbin").symlink_to(outside / "real", target_is_directory=True)
-        said = restore_checks._misplaced(outside / "sbin" / "evil", True)
+        said = restore_checks._misplaced(outside / "sbin" / "evil", True)[0]
         self.assertIn(plain, said)
         self.assertIn(f"({outside / 'sbin'} is a symlink)", said)
         self.assertNotIn("mv ", said)
@@ -119,17 +120,17 @@ class LinkedStateDirectory(Fixture):
         home = config.home()
         (home / "diaktoros-runtime.json").rename(self.root / "runtime.json")
         (home / "diaktoros-runtime.json").symlink_to(self.root / "runtime.json")
-        said = restore_checks._misplaced(home / "diaktoros-runtime.json", True)
+        said = restore_checks._misplaced(home / "diaktoros-runtime.json", True)[0]
         self.assertTrue(plain in said and "mv " not in said and "ordinary directory" not in said)
         # A link above the Hermes home (a host whose /home is one): the first link on the path
         # is not this install's to move, whatever lies below it.
         with mock.patch.object(config, "home", return_value=outside / "sbin" / "home"):
-            said = restore_checks._misplaced(outside / "sbin" / "home" / "state" / "x", True)
+            said = restore_checks._misplaced(outside / "sbin" / "home" / "state" / "x", True)[0]
         self.assertTrue(plain in said and "mv " not in said)
         self.assertIn(f"({outside / 'sbin'} is a symlink)", said)
         # The loop's own state directory, the one case it fits.
         self.assertIn(f"mv {self.state} {self.state}.link",
-                      restore_checks._misplaced(self.queue, True))
+                      restore_checks._misplaced(self.queue, True)[0])
 
     def test_a_live_loops_state_directory_outside_the_home_gets_the_way_out(self):
         """Review of #3988, round 2, F6: every link that got the advice was below the Hermes
@@ -140,12 +141,12 @@ class LinkedStateDirectory(Fixture):
         (self.root / "data-disk").mkdir()
         custom.symlink_to(self.root / "data-disk", target_is_directory=True)
         self.assertNotIn(config.home(), custom.parents)
-        self.assertNotIn("mv ", restore_checks._misplaced(custom / "queue.json", True),
+        self.assertNotIn("mv ", restore_checks._misplaced(custom / "queue.json", True)[0],
                          "no loop here uses it yet")
         loop_file = config.config_dir() / "one.json"
         loop_file.write_text(json.dumps({**json.loads(loop_file.read_text()),
                                          "state_dir": str(custom)}))
-        said = restore_checks._misplaced(custom / "queue.json", True)
+        said = restore_checks._misplaced(custom / "queue.json", True)[0]
         self.assertIn(f"{custom} is a symlink (to {self.root / 'data-disk'})", said)
         self.assertIn(f"mv {custom} {custom}.link", said)
 
@@ -253,6 +254,78 @@ class LinkToNothing(Fixture):
                 (disk / linked.name).rename(linked)
                 loop_file.write_text(usual)
 
+    def test_each_symlinked_host_file_stops_the_backup(self):
+        """#3993: a symlinked host file stops the backup, names the link, and keeps old archives."""
+        @contextlib.contextmanager
+        def linked(item: Path):
+            disk = self.moved(item)
+            try:
+                yield
+            finally:
+                item.unlink()
+                (disk / item.name).rename(item)
+
+        for key in backup_walk.HOST_FILES:
+            with self.subTest(host_file=key):
+                item = config.host_path(key)
+                item.parent.mkdir(parents=True, exist_ok=True)
+                item.write_text("{}")
+                with linked(item):                   # where it points, and what to do (#4055)
+                    target = os.readlink(item)
+                self.refused(f"cannot back up symlinked host file {item} (-> {target}); put the "
+                             "file itself there and back up again", linked(item))
+
+    def test_each_dry_run_answers_as_the_real_run_when_the_backup_would_be_refused(self):
+        """#4054: ``migrate``'s said it would go ahead, and ``restore``'s refused for a backup the
+        restore does not take, with nothing of the archive's on the host yet."""
+        good, one = self.root / "good.tar.gz", self.root / "one.tar.gz"
+        queue = self.state / "queue.json"
+        backup.create(good)
+        tb.rewrite_manifest(good, one, lambda manifest: manifest.update(
+            files=[entry for entry in manifest["files"] if entry["path"] == str(queue)],
+            routes={}, cron=None))
+        saved = queue.read_text()
+        runtime = config.host_path("runtime")
+        self.moved(runtime)
+        why = f"cannot back up symlinked host file {runtime}"
+        for dry_run, said in ((True, "would fail"), (False, "failed")):
+            with self.subTest("migrate", dry_run=dry_run):
+                code, text = self.run_cmd(cli.cmd_migrate, dry_run=dry_run)
+                self.assertEqual(code, 2, text)
+                self.assertIn(f"cannot migrate: the backup before it {said} ({why}", text)
+                self.assertNotIn("would write", text)
+            with self.subTest("restore over a file", dry_run=dry_run):
+                code, text = self.run_cmd(cli.cmd_restore, file=str(one), dry_run=dry_run, force=True)
+                self.assertEqual(code, 2, text)
+                self.assertIn(why, text)
+        queue.unlink()
+        for dry_run in (True, False):
+            with self.subTest("restore of what is not there", dry_run=dry_run):
+                code, text = self.run_cmd(cli.cmd_restore, file=str(one), dry_run=dry_run, force=True)
+                self.assertEqual(code, 0, text)
+        self.assertEqual(queue.read_text(), saved)
+
+    def test_migrates_dry_run_reads_what_its_backup_would(self):
+        """#4054: the route registry, the job store and the ledger go into the archive too. A sound
+        install is previewed as before, with nothing written."""
+        registry = routes.subs_path()
+        usual = registry.read_text()
+        registry.write_text("not JSON")
+        code, text = self.run_cmd(cli.cmd_migrate, dry_run=True)
+        self.assertEqual(code, 2, text)
+        self.assertIn(f"the backup before it would fail (cannot read the route registry {registry}", text)
+        registry.write_text(usual)
+        ledger = config.host_path("ledger")
+        disk = self.moved(ledger)
+        with unmounted(disk):
+            code, text = self.run_cmd(cli.cmd_migrate, dry_run=True)
+        self.assertEqual(code, 2, text)
+        self.assertIn(f"the backup before it would fail (cannot read {ledger}", text)
+        code, text = self.run_cmd(cli.cmd_migrate, dry_run=True)
+        self.assertEqual(code, 0, text)
+        self.assertIn("backup: would write ", text)
+        self.assertFalse(backup.backups_dir().exists())
+
     def test_a_path_that_is_really_not_there_is_still_absent(self):
         """Nothing on the way is a dead link: a missing directory, and one below a live link."""
         missing = self.root / "no" / "such" / "place"
@@ -344,7 +417,7 @@ class LockFile(Fixture):
         empty, full = self.state / "state.lock", self.state / "sweep.lock"
         empty.touch()
         full.write_text("data")
-        self.assertIn(full.name, backup._LOCK_NAMES)
+        self.assertIn(full.name, backup._load_writers())
         out = self.root / "b.tar.gz"
         backup.create(out)
         self.assertIn(str(full), self.archived(out))
@@ -560,6 +633,82 @@ class UndoCoverage(Fixture):
                  self.assertRaises(backup.BackupError) as raised:
                 check()
             self.assertEqual(str(raised.exception), f"cannot read {stray}: Input/output error")
+
+
+
+class DirectoryThatCannotBeSynced(Fixture):
+    """Review of #4119, F1: a directory that may be written to and not read, or whose filesystem
+    syncs none. What is put there is there, and a backup or restore that works goes on working."""
+
+    @contextlib.contextmanager
+    def unsyncable(self, folder: Path, error: int):
+        """Opening ``folder`` to read (``EACCES``, as with mode 0300), or syncing it, fails."""
+        real_open, real_fsync, sync = os.open, os.fsync, mock.Mock()
+
+        def opened(path, flags, *a, **kw):
+            if error == errno.EACCES and flags & os.O_DIRECTORY and str(path) == str(folder):
+                raise OSError(error, os.strerror(error), str(path))
+            return real_open(path, flags, *a, **kw)
+
+        def fsync(fd):
+            if error != errno.EACCES and os.path.samestat(os.fstat(fd), os.stat(folder)):
+                raise OSError(error, os.strerror(error))
+            real_fsync(fd)
+        with mock.patch.object(os, "open", opened), mock.patch.object(os, "fsync", fsync), \
+                mock.patch.object(os, "sync", sync):
+            yield sync
+
+    def test_a_backup_there_is_written_and_the_whole_system_synced_for_it(self):
+        drop = self.root / "drop"
+        drop.mkdir()
+        for error in (errno.EACCES, errno.EINVAL):
+            for out in (drop / f"{error}.tar.gz", drop / f"new-{error}" / "b.tar.gz"):
+                with self.subTest(errno.errorcode[error], out=out), self.unsyncable(drop, error) as sync:
+                    code, text = self.run_cmd(cli.cmd_backup, out=str(out), keep=None, verify=None)
+                    self.assertEqual(code, 0, text)
+                    self.assertEqual(backup.verify(out)[1], [])
+                    sync.assert_called_once_with()
+
+    def test_a_restore_that_makes_a_directory_there_goes_through(self):
+        out = self.root / "b.tar.gz"
+        backup.create(out)
+        state = config.state_dir(config.load_id("one"))
+        shutil.rmtree(state)
+        with self.unsyncable(state.parent, errno.EACCES) as sync:
+            code, text = self.run_cmd(cli.cmd_restore, file=str(out), dry_run=False, force=True)
+        self.assertEqual(code, 0, text)
+        self.assertTrue(state.is_dir() and sync.called)
+
+    def test_a_restore_whose_files_go_there_stops_before_its_rows_commit(self):
+        """Round 2, F3: later steps write there too, and their own sync fails: by then the rows
+        were the archive's, and no command it named ended the pause."""
+        from diaktoros.state import migrate
+        queue = config.state_dir(config.load_id("one")) / "queue.json"
+        with contextlib.closing(sqlite3.connect(self.db)) as con:
+            con.execute("CREATE TABLE late (x)")
+            con.execute("INSERT INTO late VALUES (1)")
+            con.commit()
+            out = self.root / "b.tar.gz"
+            backup.create(out)
+            con.execute("UPDATE late SET x = 2")
+            con.commit()
+            queue.write_text('{"live": 1}')
+            for folder in (migrate.marker_path().parent.parent, queue.parent):
+                with self.subTest(folder.name), self.unsyncable(folder, errno.EACCES):
+                    code, text = self.run_cmd(cli.cmd_restore, file=str(out), dry_run=False, force=True)
+                    self.assertEqual(code, 2, text)
+                    self.assertEqual(con.execute("SELECT x FROM late").fetchall(), [(2,)], text)
+                    self.assertEqual(queue.read_text(), '{"live": 1}')
+                    with mock.patch.object(cli.lifecycle, "_migrate", return_value=0):
+                        code, text = self.run_cmd(cli.cmd_migrate, dry_run=False)
+                    self.assertEqual((code, migrate.paused()), (0, None), text)
+
+    def test_a_disk_that_fails_still_fails_the_backup(self):
+        drop = self.root / "drop"
+        drop.mkdir()
+        with self.unsyncable(drop, errno.EIO):
+            code, text = self.run_cmd(cli.cmd_backup, out=str(drop / "b.tar.gz"), keep=None, verify=None)
+        self.assertEqual((code, list(drop.iterdir())), (2, []), text)
 
 
 if __name__ == "__main__":

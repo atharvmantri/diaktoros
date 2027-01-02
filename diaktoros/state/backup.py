@@ -15,7 +15,7 @@ private as ``NOT FINISHED``, but it does not refuse on them: the write goes ahea
 is printed with the final report.
 
 Writer scaffolding is deliberately left out too (#1060, #1694): the plugin's own lock files
-(an *empty* file directly in a state directory with a name a writer registered, ``_LOCK_NAMES``;
+(an *empty* file directly in a state directory with a name a writer registered, ``_load_writers``;
 a lock-named file holding data is archived) and in-progress temp files (``util.atomic_write``'s
 name shape *and* held open by their writer), so ``restore`` never writes them back. A listed file
 that is gone by the time it is read (a temp renamed into place, an ``artifacts/<n>/`` file
@@ -47,7 +47,7 @@ has to pass it to get a count other than ``DEFAULT_KEEP``. An output directory s
 from __future__ import annotations
 
 import contextlib
-import gzip
+import functools
 import io
 import importlib
 import json
@@ -62,7 +62,7 @@ import tempfile
 import time
 import zlib
 
-from . import backup_reads, backup_walk
+from . import backup_limits, backup_reads, backup_walk
 from .ledger import read_only
 from ..config import credentials
 from ..config import install_marker
@@ -203,6 +203,12 @@ def prune(keep: int, protect: pathlib.Path | None = None) -> list[pathlib.Path]:
 # them, so ``_load_writers`` imports every module of the package whose source calls
 # ``register_lock(``: found by that call, not by a list here, so a new writer needs nothing else.
 # Exact names, not a ``*.lock`` pattern: a user's ``user.lock`` is state (#1060).
+#
+# Run when a file is first classified by its name (``_transient``), not when this module is
+# imported (#3607): it returns only once every writer is imported, so the set is whole before
+# it is first consulted, and the same for the rest of the process. A writer that does not import
+# stops that backup by name; the failure is not kept, and the next call tries again.
+@functools.cache
 def _load_writers() -> frozenset[str]:
     root = pathlib.Path(__file__).resolve().parents[1]   # the plugin, not this state/ package
     for path in sorted(root.rglob("*.py")):
@@ -212,11 +218,13 @@ def _load_writers() -> frozenset[str]:
         if parts[-1] == "__init__":
             parts = parts[:-1]
         if parts and parts != ("util",) and parts != ("state", "backup"):
-            importlib.import_module("." + ".".join(parts), __package__.rpartition(".")[0])
+            try:
+                importlib.import_module("." + ".".join(parts), __package__.rpartition(".")[0])
+            except Exception as exc:
+                raise BackupError(f"cannot tell which files are the plugin's own locks: "
+                                  f"{'.'.join(parts)} does not import ({type(exc).__name__}: "
+                                  f"{exc})") from exc
     return frozenset(util.LOCK_NAMES)
-
-
-_LOCK_NAMES = _load_writers()
 
 
 def _transient(path: pathlib.Path, root: pathlib.Path) -> bool:
@@ -225,7 +233,7 @@ def _transient(path: pathlib.Path, root: pathlib.Path) -> bool:
     Only what is known to be scaffolding, and only where the writers put it: directly in the
     directory they own (``root``), never below it (``artifacts/<n>/`` holds a loop's work product,
     which may legitimately contain any name):
-    - an *empty* file with one of the plugin's own lock names (``_LOCK_NAMES``): flock files never
+    - an *empty* file with one of the plugin's own lock names (``_load_writers``): flock files never
       hold data. Any other ``*.lock`` (``Cargo.lock``, ``user.lock``) is state and is kept;
     - a temp file a writer holds right now: a name of ``util.atomic_write``'s shape
       (``.<name>.<8 chars>.dktmp``) *and* an ``flock`` held on the file (``util.hold_temp``, taken
@@ -235,7 +243,7 @@ def _transient(path: pathlib.Path, root: pathlib.Path) -> bool:
     What is left out is never silent: ``_regular_files`` reports a temp and the manifest lists it."""
     if path.parent != root:
         return False
-    if path.name in _LOCK_NAMES:
+    if path.name in _load_writers():
         return not backup_walk.size(path, BackupError)   # empty, or gone since the listing
     return util.is_temp_name(path.name) and util.temp_in_use(path)
 
@@ -356,23 +364,18 @@ def _loops_at_rest():
 def _listed_files(loops: list[dict], lock: bool = True, listed=None) -> tuple[
         list[tuple[pathlib.Path, pathlib.Path | None, str]], list[str]]:
     """The files ``create`` archives, as ``(target, source, kind)``, and what it leaves out
-    (``skipped``: temp-shaped names and the loops' cache directories; the manifest lists them):
+    (``skipped``: temp-shaped names, cache directories and symlinks; the manifest lists them):
     the loop files, the host's own files and directories (``backup_walk``), and each loop's
     state directory. The ledger is added later."""
     files: list[tuple[pathlib.Path, pathlib.Path | bytes | None, str]] = []
     files += _loop_files(lock, listed)
-    for key in backup_walk.HOST_FILES:
-        path = config.host_path(key)
-        if stat.S_ISREG(backup_walk.kind(path, BackupError) or 0):
-            files.append((path, path, "file"))
+    for path in backup_walk.host_files(BackupError):
+        files.append((path, path, "file"))
     skipped: list[str] = []
-    for key in backup_walk.HOST_DIRS:
-        for path in _regular_files(config.host_path(key), skipped):
-            files.append((path, path, "file"))
-    prune = backup_walk.caches(map(config.state_dir, loops), BackupError)
-    for loop in loops:
-        for path in _regular_files(config.state_dir(loop), skipped, prune=prune):
-            files.append((path, path, "file"))
+    dirs = [config.state_dir(loop) for loop in loops]
+    prune = backup_walk.caches(dirs, BackupError)     # for every walk, the host's too (#4029)
+    for root in [*map(config.host_path, backup_walk.HOST_DIRS), *dirs]:
+        files += [(path, path, "file") for path in _regular_files(root, skipped, prune=prune)]
     return files, skipped
 
 
@@ -496,7 +499,7 @@ def _write(out: pathlib.Path, chosen: bool, half_moved: dict | None,
         manifest = _manifest(loops, skipped, half_moved)
     ledger = run_supervisor.production_ledger()     # examined before an archive exists
     has_ledger = stat.S_ISREG(backup_walk.kind(ledger, BackupError, follow=True) or 0)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    util.make_dirs(out.parent)
     fd, out = _open_new(out, chosen)
     try:
         # ``closefd=False``: the lock is on ``fd`` and must outlive the stream (see ``using``).
@@ -505,7 +508,7 @@ def _write(out: pathlib.Path, chosen: bool, half_moved: dict | None,
                 tempfile.TemporaryDirectory() as scratch:
             if not chosen:
                 tar.addfile(tarfile.TarInfo(DEFAULT_MARK))   # provenance: first member, see prune
-            if has_ledger:
+            if has_ledger:             # before the files (#3173)
                 snap = pathlib.Path(scratch) / "ledger"
                 _snapshot_ledger(ledger, snap)
                 files.append((ledger, snap, "ledger"))
@@ -516,6 +519,8 @@ def _write(out: pathlib.Path, chosen: bool, half_moved: dict | None,
             info.size, info.mtime, info.mode = len(raw), int(time.time()), 0o600
             tar.addfile(info, io.BytesIO(raw))
         os.chmod(out, 0o600)           # still locked: no other run's prune can take it from here
+        os.fsync(fd)                   # whole on disk before a restore overwrites what it holds
+        util.sync_dir(out.parent)
     except BaseException:
         try:
             out.unlink(missing_ok=True)
@@ -527,43 +532,27 @@ def _write(out: pathlib.Path, chosen: bool, half_moved: dict | None,
 
 def read_manifest(archive: pathlib.Path) -> dict:
     try:
-        with tarfile.open(archive, "r:gz") as tar:
-            member = tar.getmember(MANIFEST)
-            manifest = json.load(tar.extractfile(member))
+        with backup_limits.opened(archive) as tar:
+            manifest = backup_limits.manifest(tar, archive)      # no larger than its limit
     except (OSError, EOFError, KeyError, ValueError, tarfile.TarError, zlib.error) as exc:
         raise BackupError(f"{archive} is not a diaktoros backup ({type(exc).__name__}: {exc})") from exc
     if not isinstance(manifest, dict) or manifest.get("version") != VERSION \
             or not isinstance(manifest.get("files"), list):
         raise BackupError(f"{archive}: unsupported backup manifest")
-    for entry in manifest["files"]:
-        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) \
-                or not isinstance(entry.get("member"), str) \
-                or not pathlib.PurePath(entry["path"]).is_absolute() \
-                or ".." in pathlib.PurePath(entry["path"]).parts:
-            raise BackupError(f"{archive}: manifest names an unsafe path")
+    if not backup_walk.plain_paths(manifest):
+        raise BackupError(f"{archive}: manifest names an unsafe path")
     return manifest
 
 
-def _read_stream_to_end(archive: pathlib.Path) -> None:
-    """Decompress the whole gzip stream of ``archive`` and throw the bytes away.
-
-    ``tarfile`` stops at the tar's own end-of-archive blocks, so the gzip trailer (CRC32 and
-    length) is never read by it: an archive cut or damaged after its last member still lists and
-    extracts. Reading to the end is what makes ``gzip`` check that trailer. Raises ``EOFError``
-    (stream cut short), ``gzip.BadGzipFile`` (an ``OSError``: bad CRC, length or header) or
-    ``zlib.error`` (corrupt deflate data)."""
-    with gzip.open(archive, "rb") as stream:
-        while stream.read(1 << 20):
-            pass
-
-
-def verify(archive: pathlib.Path) -> tuple[int, list[str]]:
+def verify(archive: pathlib.Path, staging: bool = False) -> tuple[int, list[str]]:
     """Read a backup back as a restore would, writing nothing outside a temp directory (#1078).
 
-    Re-reads the manifest (``read_manifest``), reads every member the manifest names to its end,
-    reads the whole gzip stream to its end so the trailer is checked too (``_read_stream_to_end``:
-    a cut or damaged tail fails here even when every member reads) and opens each ledger snapshot
-    with SQLite's integrity check. Returns ``(members read, problems)``; no problems means the
+    Re-reads the manifest (``read_manifest``), asks what the archive would expand to and whether
+    the disk has room for it (for a restore's staging too when ``staging``) before it expands
+    anything (``backup_limits``, #3537), reads every member a restore would put back to its
+    end, reads the whole gzip stream to its end so the trailer is checked too
+    (``backup_limits.stream``: a cut or damaged tail fails here even when every member reads)
+    and opens each ledger snapshot with SQLite's integrity check. Returns ``(members read, problems)``; no problems means the
     archive is restorable as far as its bytes go. Whether it is *safe* to restore here is
     ``restore_checks.unsafe``'s question. ``restore`` asks both, dry run or not. A manifest
     that does not read raises ``BackupError``."""
@@ -572,11 +561,13 @@ def verify(archive: pathlib.Path) -> tuple[int, list[str]]:
     problems: list[str] = []
     read = 0
     try:
-        with tarfile.open(archive, "r:gz") as tar, tempfile.TemporaryDirectory() as scratch:
-            for index, entry in enumerate(manifest["files"]):
-                try:
-                    member = tar.getmember(entry["member"])
-                except KeyError:
+        with backup_limits.opened(archive) as tar, tempfile.TemporaryDirectory() as scratch:
+            names = backup_limits.names(tar)
+            entries = backup_limits.members(names, manifest)     # what a restore puts back:
+            backup_limits.room(names, entries, scratch, staging)    # only those were asked about,
+            for index, entry in enumerate(entries):                 # so only those are expanded
+                member = names.get(entry["member"])
+                if member is None:
                     problems.append(f"{entry['path']}: member {entry['member']} is missing")
                     continue
                 if not member.isfile():
@@ -593,9 +584,11 @@ def verify(archive: pathlib.Path) -> tuple[int, list[str]]:
                     if why:
                         problems.append(f"{entry['path']}: {why}")
                 copy.unlink()        # one member's room at a time: every restore needs it (#3534)
-        _read_stream_to_end(archive)
+        backup_limits.stream(archive)
     except (OSError, EOFError, tarfile.TarError, zlib.error) as exc:
         problems.append(f"the archive cannot be read to its end ({type(exc).__name__}: {exc})")
+    except BackupError as exc:              # over a limit: named, with the size found
+        problems.append(str(exc))
     return read, problems
 
 
@@ -635,7 +628,7 @@ def _stage(data, target: pathlib.Path) -> pathlib.Path:
     The file is new, 0600 and of an unpredictable name (``mkstemp``): nothing that was there, a
     planted symlink included, is written through or reused (#3536). Nothing live is touched: ``put_files`` swaps the staged
     files in only once every member has been read and written."""
-    target.parent.mkdir(parents=True, exist_ok=True)
+    util.make_dirs(target.parent)
     fd, name = tempfile.mkstemp(prefix=util.prefix_beside(target, "restore"), dir=target.parent)
     tmp = pathlib.Path(name)
     try:
@@ -643,34 +636,12 @@ def _stage(data, target: pathlib.Path) -> pathlib.Path:
             os.fchmod(fd, 0o600)          # ``mkstemp`` leaves it to the umask
             while chunk := data.read(1 << 20):
                 stream.write(chunk)
+            stream.flush()
+            os.fsync(fd)                  # in place for good before the ledger commits
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
     return tmp
-
-
-def _swap_in(staged: list[tuple[pathlib.Path, pathlib.Path, bool]],
-             undo: list[tuple[pathlib.Path, pathlib.Path | None]],
-             found: dict | None = None, blanked: dict | None = None) -> None:
-    """Put each staged file in place, journalling in ``undo`` how to take it back: each live file
-    it displaces (and, for the ledger, its ``-wal``/``-shm``/``-journal`` sidecars, which belong
-    to the live database, not the restored one) is renamed aside first, as ``(path, aside)``; a
-    path that did not exist is ``(path, None)``. The staged file stays, for ``roll_back``.
-    The old ledger is made unusable (``blanked``) before its name is given away."""
-    from . import restore_checks, restore_undo  # noqa: PLC0415 - they import the gates
-    for tmp, target, ledger in staged:
-        sides = [pathlib.Path(str(target) + s) for s in ("-wal", "-shm", "-journal")] if ledger else []
-        for path in [target, *sides]:
-            if os.path.lexists(path):
-                aside = util.set_aside(path, "pre-restore")
-                undo.append((path, aside))
-                if path in (found or ()):          # the target, and a ledger's ``-wal``
-                    restore_checks.require_same(path, aside, found, wal=path != target)
-            else:
-                undo.append((path, None))
-        if ledger and blanked is not None:
-            restore_undo.blank_ledger(undo, staged, found, blanked)
-        restore_undo.put_new(tmp, target)
 
 
 def put_files(archive: pathlib.Path, manifest: dict, settled: list[dict] | None = None,
@@ -695,51 +666,65 @@ def _put_files(archive: pathlib.Path, manifest: dict, settled: list[dict],
 
     Every member is first streamed to a temp file beside its target (``_stage``), so a member that
     cannot be read or a full disk fails before anything live is touched; such a failure is raised
-    as ``NothingWritten`` (a ``KeyboardInterrupt`` is not wrapped). Only then are the staged
-    files swapped in (``_swap_in``), each displaced file renamed aside and journalled; if a swap
-    fails, the journal is rolled back (``restore_undo``) and the live files are what they were. A
-    rollback that itself fails is named in the ``BackupError``, with where each original was left.
-    Directories created for new targets are not removed. Then every absolute state directory the
-    manifest declares is created. A staged ledger is settled first (``restore_settle``): the
-    runs it marks uncertain (``restore_settle.settle``) are appended to ``settled``. A target
+    as ``NothingWritten`` (a ``KeyboardInterrupt`` is not wrapped). Only then are the staged files
+    swapped in (``restore_undo.swap_in``), each displaced file renamed aside and journalled; if a
+    swap fails, the journal is rolled back and the live files are what they were. A rollback that
+    itself fails is named in the ``BackupError``, with where each original was left. Directories
+    made for new targets stay; every absolute state directory the manifest declares is made last.
+    The ledger's rows go into the live file after the swaps (``restore_undo.put_rows``), and then
+    nothing is rolled back. The runs marked uncertain in it are appended to ``settled``. A target
     that is not as ``found`` (before the undo backup) is not overwritten (#3535)."""
-    from . import restore_checks, restore_settle, restore_undo  # noqa: PLC0415 - as above
-    staged: list[tuple[pathlib.Path, pathlib.Path, bool]] = []
+    from . import migrate, restore_checks, restore_undo  # noqa: PLC0415 - as above
+    staged: list[tuple[pathlib.Path, pathlib.Path]] = []
+    ledgers: list[tuple[pathlib.Path, pathlib.Path]] = []
     undo: list[tuple[pathlib.Path, pathlib.Path | None]] = []
-    blanked: dict[pathlib.Path, tuple] = {}
+    committed: list[bool] = []
     try:
-        with nothing_written(), tarfile.open(archive, "r:gz") as tar:   # no live file swapped yet
+        with nothing_written(), backup_limits.opened(archive) as tar:   # no live file swapped yet
+            names = backup_limits.names(tar)
+            backup_limits.room(names, backup_limits.members(names, manifest), None, True)
             for entry in manifest["files"]:
-                member = tar.getmember(entry["member"])
+                member = names[entry["member"]]
                 if not member.isfile():
                     raise BackupError(f"{archive}: {entry['member']} is not a regular file")
                 target = pathlib.Path(entry["path"])
-                staged.append((_stage(tar.extractfile(member), target), target,
-                               entry.get("kind") == "ledger"))
-            for tmp, _, ledger in staged:      # before any swap: a failure writes nothing
-                if ledger:
-                    settled += restore_settle.settle(tmp)
-            for _, target, _ in staged:        # and again as each is swapped
+                (ledgers if entry.get("kind") == "ledger" else staged).append(
+                    (_stage(tar.extractfile(member), target), target))
+            if len(ledgers) > 1:
+                raise BackupError(f"{archive}: lists more than one run ledger")
+            for _, target in staged + ledgers:        # and again as each is swapped
                 restore_checks.require_same(target, target, found)
+            for tmp, target in ledgers:
+                settled += restore_undo.make_ready(tmp, target)
+                if not os.path.lexists(target):       # an empty one goes in like any other file
+                    staged.append((_stage(io.BytesIO(), target), target))
+                    found = {**(found or {}), target: restore_checks.as_found(staged[-1][0])}
+                    found.pop(pathlib.Path(f"{target}-wal"), None)
             restore_undo.require_links(staged)
-            made = {tmp: restore_checks.as_found(tmp) for tmp, _, _ in staged}
+            made = {tmp: restore_checks.as_found(tmp) for tmp, _ in staged}
         try:
-            _swap_in(staged, undo, found, blanked)
-            restore_undo.require_untouched(undo, staged, found, blanked)
+            with nothing_written():
+                migrate.restoring()
+            restore_undo.swap_in(staged, undo, found)
+            restore_undo.require_untouched(undo, found)
+            for tmp, target in ledgers:
+                restore_undo.put_rows(tmp, target, undo, found, committed)
+            committed.append(True)
         except BaseException as exc:
-            left = restore_undo.roll_back(undo, staged, made, blanked)
+            left = [] if committed else restore_undo.roll_back(undo, staged, made)
             if left:
                 raise BackupError(f"restore failed ({exc}) and could not be undone for: "
                                   + "; ".join(left)) from exc
+            if not committed:
+                migrate.put_back()
             raise
-        for _, aside in undo:
+    finally:
+        for _, aside in undo if committed else ():
             if aside is not None:
                 aside.unlink(missing_ok=True)
-    finally:
-        for file, _ in blanked.values():
-            file.close()
-        for tmp, _, _ in staged:
-            tmp.unlink(missing_ok=True)
+        for tmp, _ in staged + ledgers:
+            for suffix in ("", "-wal", "-shm", "-journal"):      # what a failed copy left, too
+                pathlib.Path(f"{tmp}{suffix}").unlink(missing_ok=True)
     for directory in manifest.get("state_dirs") or []:
         if pathlib.PurePath(directory).is_absolute():
             pathlib.Path(directory).mkdir(parents=True, exist_ok=True)

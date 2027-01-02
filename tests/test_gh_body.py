@@ -260,6 +260,14 @@ class ErrorBody(Peer):
         self.assertEqual(response.status, 502)
         self.assertTrue(response.error.startswith("HTTP 502"), response.error)
 
+    def test_the_app_transport_keeps_error_response_headers(self):
+        self.cut(429, "X-RateLimit-Remaining: 0\r\n")
+        with mock.patch.object(github_app, "jwt", return_value="j"), \
+             mock.patch.object(github_app, "entry", return_value={"app_id": 5}):
+            response = github_app._as_app(LOOP, "an-app[bot]", "/app")
+        self.assertEqual(response.status, 429)
+        self.assertEqual(response.headers.get("x-ratelimit-remaining"), "0")
+
 
 class Ceiling(Peer):
     def test_a_body_at_the_ceiling_is_read_and_one_byte_over_is_refused_unstored(self):

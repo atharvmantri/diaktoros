@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import re
 
-from . import config, gh, review_receipt
+from . import config, gh, review_receipt, util
 
 
 def sweep(loop: dict, prs: list) -> list[str]:
@@ -41,9 +41,9 @@ def sweep(loop: dict, prs: list) -> list[str]:
     for run in review_posts.held(sup, loop['repo']):
         if not sup.push_worker_gone(run['id']):
             continue
-        found, body, absent = _read_back(loop, run)
+        found, body, absent, at = _read_back(loop, run)
         if found is not None:
-            lines += _confirm(loop, sup, run, found, body)
+            lines += _confirm(loop, sup, run, found, body, at=at)
             continue
         review_posts.unseen(sup, run['id'], absent)
         if absent and review_posts.settle(sup, run['id'], None):
@@ -54,7 +54,8 @@ def sweep(loop: dict, prs: list) -> list[str]:
     return lines
 
 
-def _confirm(loop: dict, sup, run, found: int, body: str) -> list[str]:
+def _confirm(loop: dict, sup, run, found: int, body: str,
+             at: float | None = None) -> list[str]:
     """Settle a run whose review ``found`` is on the PR, after reading the PR again (F7 on
     #3140); the operator line, or none while it stays uncertain."""
     from .run_supervisor import review_posts
@@ -81,8 +82,8 @@ def _confirm(loop: dict, sup, run, found: int, body: str) -> list[str]:
             return []
         return [f"{where}, but the PR is no longer as reviewed ({reason}); the review is not "
                 "counted as a clean verdict, the run is final and nothing was posted again."]
-    if not _findings(loop, sup, run, found, body) or not review_posts.settle(sup, run['id'],
-                                                                             found):
+    if not _findings(loop, sup, run, found, body, at=at) or not review_posts.settle(sup, run['id'],
+                                                                                    found):
         return []
     from . import merge_check
     merge_check.refresh_quietly(loop, int(run['pr']))
@@ -123,7 +124,8 @@ def _moved(pr: dict, run) -> bool:
                for sha, old in zip(now, was, strict=True))
 
 
-def _findings(loop: dict, sup, run, review_id: int, body: str) -> bool:
+def _findings(loop: dict, sup, run, review_id: int, body: str,
+              at: float | None = None) -> bool:
     """Record the found review's findings, as ``RunBroker._write_done`` does in the turn, before
     the run is settled (F8 on #3140), so no interruption leaves a trusted receipt without them:
     once per review ID (``findings.record_once``), so a sweep that repeats it after an
@@ -134,21 +136,22 @@ def _findings(loop: dict, sup, run, review_id: int, body: str) -> bool:
     from .run_supervisor import review_posts
     try:
         if not review_posts.later_review(sup, run['id']):
-            findings.record_once(loop, int(run['pr']), run['head'], body, review_id)
+            findings.record_once(loop, int(run['pr']), run['head'], body, review_id, at=at)
     except Exception:
         return False
     return True
 
 
-def _read_back(loop: dict, run) -> tuple[int | None, str | None, bool]:
-    """``(id, body, absent)``: the run's review (the lowest ID, if posted twice) and its body
-    as posted, or None with whether this read proves it absent (see the module docstring)."""
+def _read_back(loop: dict, run) -> tuple[int | None, str | None, bool, float | None]:
+    """``(id, body, absent, submitted_at)``: the run's review (the lowest ID, if posted twice),
+    its body as posted, and its submission time (epoch seconds or None), or None with whether
+    this read proves it absent (see the module docstring)."""
     try:
         items, error = gh.reviews_read(loop, int(run['pr']), login=loop.get('read_token'))
     except Exception:
         items, error = None, 'unreadable'
     if not isinstance(items, list) or error:
-        return None, None, False
+        return None, None, False, None
     found, unsure = {}, False
     for review in items:
         body = review.get('body') if isinstance(review, dict) else None
@@ -161,9 +164,10 @@ def _read_back(loop: dict, run) -> tuple[int | None, str | None, bool]:
         rid = review.get('id')
         if (type(rid) is int and rid > 0 and user.get('id') == run['principal_id']
                 and review.get('commit_id') == run['head'] and review.get('state') == run['sent']):
-            found[rid] = body
+            found[rid] = (body, util.iso_epoch(review.get('submitted_at')))
         else:
             unsure = True                       # the mark, but not as sent: the operator's
     if found:
-        return min(found), found[min(found)], False
-    return None, None, not unsure
+        first = min(found)
+        return first, found[first][0], False, found[first][1]
+    return None, None, not unsure, None

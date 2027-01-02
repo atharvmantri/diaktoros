@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from diaktoros import config, finding_status, gh, merge_check, review_receipt, run_supervisor
+from diaktoros import config, finding_status, gh, merge_check, review_receipt, run_supervisor, util
 from diaktoros import findings as findings_mod, state as state_mod
 from diaktoros.run_supervisor import Supervisor, review_posts, workers
 from diaktoros.state import ledger
@@ -70,6 +70,24 @@ class SweepTests(ReceiptFixture):
 
     def findings(self):
         return state_mod.state_for({**self.loop, **LOOP}).findings_get(7)
+
+    def test_a_found_review_submitted_before_accept_settles_its_finding_3984(self):
+        now = time.time()
+        self.ended_unknown('Blocking.\n\nF1 [unchecked]: src/a.py: leak\n\nNot verified: nothing')
+        with ledger.connect(self.sup.db) as con:
+            con.execute(
+                "INSERT INTO runs(id,delivery,repo,pr,head,seat,state,attempts,turn_key,"
+                "launch_intent,created,updated) VALUES('r1','r1',?,7,?,'adjudicator','succeeded',"
+                "1,'breach:1',?,?,?)", (REPO, HEAD, now - 300, now - 300, now))
+            con.execute(
+                "INSERT INTO rulings(run_id,repo,pr,head,turn_key,verdict,body,created,updated) "
+                "VALUES('r1',?,7,?,'breach:1','ACCEPT','ruled',?,?)", (REPO, HEAD, now - 200, now))
+        found = self.review(self.sent, review_id=23)
+        found['submitted_at'] = util.iso_at(now - 600)
+        self.listed = [found]
+        self.assertIn('is on the PR (review 23)', self.sweep()[0])
+        self.assertEqual(self.findings()['findings']['F1']['state'], 'accepted')
+        self.assertEqual(findings_mod.open_ids(self.findings()), [])
 
     def test_a_found_review_records_its_findings_and_refreshes_the_merge_check_once(self):
         self.ended_unknown('Blocking.\n\nF1: the buffer is fixed-size\nF2: no test covers it\n'

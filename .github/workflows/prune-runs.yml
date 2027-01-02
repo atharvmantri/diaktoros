@@ -1,16 +1,18 @@
 name: Prune workflow runs
 
-# Keeps the Actions history bounded (#902): the newest runs, plus every run whose commit is an open
-# PR's head or the default branch's head (the loop reads those runs' checks and logs), plus every
-# run still going. Deleting a run removes its logs and artifacts with it.
+# Keeps the Actions history bounded (#902): the newest 1,000 runs, about a week, plus every run whose
+# commit is an open PR's head or the default branch's head (the loop reads those runs' checks and
+# logs), plus every run still going. Deleting a run removes its logs and artifacts with it.
 on:
   schedule:
-    - cron: "17 6 * * 0"          # Sundays, 06:17 UTC
+    # Every six hours: one prune deletes at most 400 (``DELETE_MAX``), and about 830 runs were made
+    # in a week. Weekly, the history only grew (4,188 runs on 2027-01-01).
+    - cron: "17 */6 * * *"
   workflow_dispatch:
     inputs:
       keep:
         description: "How many of the newest runs to keep"
-        default: "100"
+        default: "1000"
       dry_run:
         description: "List what would be deleted, delete nothing"
         type: boolean
@@ -37,7 +39,7 @@ jobs:
       - name: Prune old runs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          KEEP: ${{ inputs.keep || '100' }}
+          KEEP: ${{ inputs.keep || '1000' }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           dry_run=()

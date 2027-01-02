@@ -152,8 +152,10 @@ def shadow_outcomes(db: Path, repo: str, since: float, until: float,
             shadows = con.execute("SELECT * FROM shadow_reviews WHERE repo=? AND created>=? "
                                   "AND created<? ORDER BY created, run_id",
                                   (repo, since, until)).fetchall()
-        except sqlite3.OperationalError:
-            return {}
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return {}
+            raise
         verdicts = _real_verdicts(con, repo, [(row["pr"], row["head"]) for row in shadows])
         real = {row["run_id"]: verdicts[(row["pr"], row["head"])] for row in shadows
                 if (row["pr"], row["head"]) in verdicts}
@@ -219,8 +221,10 @@ def shadow_found(db: Path, repo: str, since: float, until: float, pr_state) -> d
             fixes = [fix for part in stats._batches(numbers) for fix in con.execute(
                 f"SELECT number, pr_number FROM issue_fixes WHERE repo=? AND kind='pr' AND "
                 f"pr_number IS NOT NULL AND number IN ({stats._marks(part)})", (repo, *part))]
-        except sqlite3.OperationalError:
-            return {}
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return {}
+            raise
     finally:
         con.close()
     if not rows:

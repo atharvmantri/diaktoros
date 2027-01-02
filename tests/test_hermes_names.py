@@ -118,10 +118,20 @@ class ThisPlugin(unittest.TestCase):
                 self.assertIn(key, used)
         self.assertGreater(len(used), 50)
 
+    def test_the_resolver_variable_looked_up_names_are_read(self):
+        used = hermes_names.used(ROOT)
+        for key in (("hermes_cli.runtime_provider", "_anthropic_cfg_base_url"),    # #4012
+                    ("hermes_cli.runtime_provider", "_codex_config_base_url"),
+                    ("hermes_cli.runtime_provider", "resolve_codex_runtime_credentials"),
+                    ("hermes_cli.runtime_provider", "resolve_xai_oauth_runtime_credentials"),
+                    ("hermes_cli.runtime_provider", "resolve_qwen_runtime_credentials")):
+            with self.subTest(key):
+                self.assertIn(key, used)
+
     def test_the_hermes_main_leg_runs_it(self):
         job = (ROOT / ".github/workflows/ci.yml").read_text().split("\n  plugin-guard:\n", 1)[1]
         job = job.split("\n  plugin-validate:\n", 1)[0]
-        self.assertIn("        if: matrix.hermes == 'main'\n"
+        self.assertIn("        if: ${{ !cancelled() && matrix.hermes == 'main' }}\n"
                       "        run: hermes/.venv/bin/python plugin/.github/scripts/hermes_names.py "
                       "hermes plugin\n", job)
 

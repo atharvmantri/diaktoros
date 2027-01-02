@@ -581,6 +581,30 @@ class Counted(unittest.TestCase):
             [int(time.time()), "reader", "GET", "/repos/R/pulls/N", "spent", 2]]}))
         self.assertEqual(gh_calls.summary(0)["reader"]["spent"], 7)
 
+    def test_a_non_finite_call_count_creates_no_phantom_login_3930(self):
+        gh_calls.directory().mkdir(parents=True)
+        now = int(time.time())
+        for bad in (float("inf"), float("nan")):
+            with self.subTest(calls=bad):
+                (gh_calls.directory() / "a.json").write_text(json.dumps({"counts": [
+                    [now, "phantom", "GET", "/repos/R/pulls/N", "spent", bad],
+                    [now, "reader", "GET", "/repos/R/pulls/N", "spent", 2]]}))
+                got = gh_calls.summary(now - 3600)
+                self.assertNotIn("phantom", got)
+                self.assertEqual(got["reader"]["spent"], 2)
+
+    def test_an_outcome_that_is_not_an_outcome_creates_no_phantom_login_4060(self):
+        gh_calls.directory().mkdir(parents=True)
+        now = int(time.time())
+        for bad in ("limit", "callers", "weird", None):
+            with self.subTest(outcome=bad):
+                (gh_calls.directory() / "a.json").write_text(json.dumps({"counts": [
+                    [now, "ghost", "GET", "/repos/R/pulls/N", bad, 5],
+                    [now, "reader", "GET", "/repos/R/pulls/N", "spent", 2]]}))
+                got = gh_calls.summary(now - 3600)
+                self.assertNotIn("ghost", got)
+                self.assertEqual(got["reader"]["spent"], 2)
+
 
 class Shape(unittest.TestCase):
     def test_what_varies_is_taken_out(self):

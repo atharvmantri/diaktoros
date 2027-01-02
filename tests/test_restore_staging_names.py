@@ -103,11 +103,11 @@ class Staging(tb.Base):
                 first.write_text("precious")          # after every look at the name
             return real(src, dst)
         undo: list = []
-        staged = [(backup._stage(io.BytesIO(b"restored"), self.queue), self.queue, False)]
-        made = {tmp: restore_checks.as_found(tmp) for tmp, _, _ in staged}
+        staged = [(backup._stage(io.BytesIO(b"restored"), self.queue), self.queue)]
+        made = {tmp: restore_checks.as_found(tmp) for tmp, _ in staged}
         with mock.patch.object(util, "rename_new", planted_first), \
                 mock.patch.object(util.secrets, "token_hex", side_effect=["aa", "bb"]):
-            backup._swap_in(staged, undo)
+            restore_undo.swap_in(staged, undo)
         self.assertEqual(undo, [(self.queue, second)])
         self.assertEqual((self.queue.read_text(), first.read_text()), ("restored", "precious"))
         self.assertEqual(restore_undo.roll_back(undo, staged, made), [])
@@ -164,7 +164,7 @@ class Staging(tb.Base):
                 before = os.umask(mask)
                 try:
                     staged = backup._stage(io.BytesIO(b"restored"), self.queue)
-                    backup._swap_in([(staged, self.queue, False)], [])
+                    restore_undo.swap_in([(staged, self.queue)], [])
                 finally:
                     os.umask(before)
                 self.assertEqual(stat.S_IMODE(self.queue.stat().st_mode), 0o600)
@@ -173,10 +173,10 @@ class Staging(tb.Base):
         """An archive can name one path twice (#3537). The second aside replaced the first, the
         only copy of the live file, and the rollback then put the archive's own copy back."""
         undo: list = []
-        staged = [(backup._stage(io.BytesIO(data), self.queue), self.queue, False)
+        staged = [(backup._stage(io.BytesIO(data), self.queue), self.queue)
                   for data in (b"first", b"second")]
-        made = {tmp: restore_checks.as_found(tmp) for tmp, _, _ in staged}
-        backup._swap_in(staged, undo)
+        made = {tmp: restore_checks.as_found(tmp) for tmp, _ in staged}
+        restore_undo.swap_in(staged, undo)
         self.assertEqual(self.queue.read_text(), "second")
         self.assertEqual(restore_undo.roll_back(undo, staged, made), [])
         self.assertEqual(self.queue.read_text(), LIVE)

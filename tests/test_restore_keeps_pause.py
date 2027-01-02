@@ -229,5 +229,67 @@ class FailedRestoreKeepsTheRightPause(Fixture):
         self.assert_restores_own_marker(code, text)
 
 
+
+class StateDirectoryThatCannotBeSynced(Fixture):
+    """#4123: ``state/`` can be written to and not read. The marker got there and its sync failed,
+    so migrate ended in a traceback, and the install was paused with no command to end it."""
+
+    @contextlib.contextmanager
+    def unreadable(self):
+        real, folder = os.open, migrate.marker_path().parent
+
+        def opened(path, flags, *a, **kw):
+            if flags & os.O_DIRECTORY and str(path) == str(folder):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, flags, *a, **kw)
+        with mock.patch.object(os, "open", opened):
+            yield
+
+    def migrate(self) -> tuple[int, str]:
+        with mock.patch.object(cli.lifecycle, "_migrate", return_value=0) as self.steps:
+            return self.run_cmd(cli.cmd_migrate, dry_run=False)
+
+    def test_neither_command_pauses_the_install_or_changes_the_pause_it_found(self):
+        half = {**INTERRUPTED, "restore": [str(self.archive)]}
+        for run in (self.migrate, lambda: self.restore(force=True)):
+            for found in (None, INTERRUPTED, half):
+                with self.subTest(run=run, found=found):
+                    migrate.marker_path().unlink(missing_ok=True)
+                    if found:
+                        migrate.marker_path().write_text(json.dumps(found))
+                    with self.unreadable():
+                        code, text = run()
+                    self.assertEqual(code, 2, text)
+                    self.assertIn(f"Permission denied: '{migrate.marker_path().parent}'", text)
+                    self.assertEqual(migrate.migrating(), found)
+                    self.assertFalse(migrate._kept_path().exists())
+        self.assertEqual(self.steps.call_count, 0)
+
+    def test_a_ctrl_c_once_the_marker_is_in_place_changes_no_pause_either(self):
+        """#4126: nothing has run yet, so there is nothing to finish."""
+        write = state_mod._atomic_write
+
+        def interrupted(path, data):
+            write(path, data)
+            raise KeyboardInterrupt
+        for run in (self.migrate, lambda: self.restore(force=True)):
+            for found in (None, INTERRUPTED):
+                with self.subTest(run=run, found=found):
+                    migrate.marker_path().unlink(missing_ok=True)
+                    if found:
+                        self.plant()
+                    with mock.patch.object(state_mod, "_atomic_write", interrupted), \
+                            self.assertRaises(KeyboardInterrupt):
+                        run()
+                    self.assertEqual(migrate.migrating(), found)
+                    self.assertFalse(migrate._kept_path().exists())
+
+    def test_a_step_that_fails_still_keeps_the_pause(self):
+        with mock.patch.object(cli.lifecycle, "_migrate", side_effect=OSError(5, "I/O error")), \
+                self.assertRaises(OSError):
+            self.run_cmd(cli.cmd_migrate, dry_run=False)
+        self.assertEqual(migrate.migrating()["pid"], os.getpid())
+
+
 if __name__ == "__main__":
     unittest.main()

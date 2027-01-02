@@ -941,6 +941,26 @@ class CITestsUnit(unittest.TestCase):
         self.assertIn("skipped in CI (64): test_pager.C.test_0, test_pager.C.test_1, "
                       "and 62 more, not named: test_aaa (60), test_native (2)\n", text)
 
+    def test_the_skipped_tests_left_out_cap_the_modules_named_3976(self):
+        """#3976: too many skipped modules still list the largest first and count the rest."""
+        limit = ci_tests.SKIPPED_SHOWN
+        for extra, tail in ((1, "and 1 more module"), (3, "and 3 more modules")):
+            with self.subTest(extra=extra):
+                total_mods = limit + extra
+                results = {f"test_z_big.C.test_{i}": "skipped" for i in range(5)}
+                results.update({f"test_y_mid.C.test_{i}": "skipped" for i in range(3)})
+                for m in range(total_mods - 2):
+                    results[f"test_m{m:03d}.C.test_0"] = "skipped"
+                text = ci_tests.section(results, "")
+                line = next(row for row in text.splitlines() if "skipped in CI" in row)
+                self.assertIn("test_z_big (5), test_y_mid (3)", line)
+                self.assertIn(tail, line)
+                self.assertNotIn("1 more modules", line)
+                self.assertNotIn(f"test_m{total_mods - 3:03d}", line)
+                after = line.split("not named: ", 1)[1]
+                self.assertEqual(after.count(" ("), limit)
+                self.assertLess(len(line), 20 * limit)
+
     def test_a_suite_within_the_limits_is_named_in_full_3661(self):
         text = ci_tests.section(self.suite("ok", "test_pager", fill=ci_tests.OK_SHOWN - 1), "")
         self.assertIn("test_aaa.C.test_0000", text)

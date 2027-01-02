@@ -14,13 +14,54 @@ import pathlib
 import stat
 import tarfile
 
-from .. import hostdirs
+from .. import config, hostdirs
 
 # The host's own files and directories (keys of ``config.HOST_FILES``) an archive holds, beside
 # the loop files, each loop's state directory and the ledger. The host notice destination and its
 # state were left out, so a restore came back with "not set" (#3540).
 HOST_FILES = ("runtime", "pacing", "host_notice")
 HOST_DIRS = ("gate_failures", "host_notice_state")
+
+
+def host_files(error) -> list[pathlib.Path]:
+    """The regular host files from ``HOST_FILES`` to archive. A symlinked host file raises
+    ``error``, naming the link and its target."""
+    found: list[pathlib.Path] = []
+    for key in HOST_FILES:
+        path = config.host_path(key)
+        mode = kind(path, error) or 0
+        if stat.S_ISLNK(mode):
+            target = os.readlink(path)
+            raise error(
+                f"cannot back up symlinked host file {path} (-> {target}); "
+                "put the file itself there and back up again"
+            )
+        if stat.S_ISREG(mode):
+            found.append(path)
+    return found
+
+
+def plain_paths(manifest: dict) -> bool:
+    """Whether each file ``manifest`` lists has a member and an absolute path with no ``..`` in it,
+    and each of them and of its state directories is a name that a file can have."""
+    for entry in manifest["files"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) \
+                or not isinstance(entry.get("member"), str) \
+                or not pathlib.PurePath(entry["path"]).is_absolute() \
+                or ".." in pathlib.PurePath(entry["path"]).parts or not nameable(entry["path"]):
+            return False
+    folders = manifest.get("state_dirs")
+    return not isinstance(folders, list) or all(nameable(folder) for folder in folders
+                                                if isinstance(folder, str))
+
+
+def nameable(path: str) -> bool:
+    """Whether a file can have this name at all (#4106): every look at one with a NUL, or with a
+    surrogate that stands for no byte, raises ``ValueError``. A name that is not UTF-8 is fine."""
+    try:
+        return b"\0" not in os.fsencode(path)
+    except UnicodeEncodeError:
+        return False
 
 
 def kind(path: pathlib.Path, error, follow: bool = False) -> int | None:
@@ -100,7 +141,13 @@ _ROOT = os.O_RDONLY | os.O_DIRECTORY                 # a walked root: its own na
 _roots: dict[pathlib.Path, tuple[int, int]] = {}
 
 
-def caches(state_dirs, error, wanted=()) -> set[tuple[int, int]]:
+class Pruned(set):
+    """``caches``' answer: the cache directories, and in ``roots`` the state directories asked
+    about, each as device and inode."""
+    roots: frozenset = frozenset()
+
+
+def caches(state_dirs, error, wanted=()) -> Pruned:
     """What the cache directories of these loop state directories are, each as its device and
     inode: ``hostdirs.CACHE_DIRS`` directly in one. By what it is, not by how it is spelled or
     where a walk meets it: one loop's state directory inside another's, or two loops sharing one,
@@ -110,13 +157,17 @@ def caches(state_dirs, error, wanted=()) -> set[tuple[int, int]]:
     Nor, for this call, is one with a ``wanted`` path below it (told by real path, whichever
     name reaches it): the undo backup of a restore takes the files that restore overwrites, and
     a restore writes whatever its archive holds, in a cache directory or not."""
-    found, above = set(), set()
+    found, above, roots = Pruned(), set(), set()
     for folder in {os.path.dirname(want) for want in wanted}:
         folder = os.path.realpath(folder)
         while folder not in above:
             above.add(folder)
             folder = os.path.dirname(folder)
     for root in state_dirs:
+        try:
+            roots.add(_same(root))
+        except OSError:                 # not there, or not to be examined: its walk says which
+            pass
         for name in sorted(hostdirs.CACHE_DIRS):
             path = pathlib.Path(root) / name
             try:
@@ -130,13 +181,17 @@ def caches(state_dirs, error, wanted=()) -> set[tuple[int, int]]:
             if not stat.S_ISREG(seen.st_mode):
                 if os.path.realpath(path) not in above:
                     found.add((seen.st_dev, seen.st_ino))
+    found.roots = frozenset(roots)
     return found
 
 
 def entries(root: pathlib.Path, error, prune=(), pruned=None) -> list[pathlib.Path]:
     """Every regular file under directory ``root``, sorted. A directory that cannot be listed,
     or an entry that cannot be examined, raises ``error``; one gone by its turn was cleaned up,
-    and is passed over. A symlink is neither entered nor taken.
+    and is passed over. A symlink is neither entered nor taken: it is added to ``pruned`` as
+    the pair ``[path, target]`` (no path is taken for one, #4034), so the archive says so
+    (#4015), unless it leads to a loop's state directory (``prune.roots``), which that loop's
+    own walk takes.
 
     What a caller gets was a regular file when the walk held its directory open. Nothing here is
     for asking again by name: a name is resolved through directories that may have changed, and
@@ -156,11 +211,15 @@ def entries(root: pathlib.Path, error, prune=(), pruned=None) -> list[pathlib.Pa
     with a trailing ``/``, so the archive says what it did not take. A directory that merely has
     such a name, anywhere, is like any other."""
     found: list[pathlib.Path] = []
+    named = {tuple(link) for link in pruned or () if isinstance(link, list)}    # to look up (#4050)
 
     def enter(name, folder: pathlib.Path, parent: int | None) -> None:
         try:
             handle = os.open(name, _DIR if parent is not None else _ROOT, dir_fd=parent)
         except FileNotFoundError:
+            if parent is None:          # the root: a caller examined it a moment ago (#4014)
+                _dead_link(root, error)
+                raise error(f"cannot read {root}: it was there a moment ago and is gone") from None
             return
         except OSError as exc:
             raise error(f"cannot read {folder}: {exc.strerror or exc}") from exc
@@ -187,14 +246,29 @@ def entries(root: pathlib.Path, error, prune=(), pruned=None) -> list[pathlib.Pa
                     enter(name, folder / name, handle)
                 elif stat.S_ISREG(mode):
                     found.append(folder / name)
+                elif stat.S_ISLNK(mode) and pruned is not None:
+                    try:
+                        if _same(name, handle) in getattr(prune, "roots", ()):
+                            continue
+                    except OSError:     # dead, or not to be followed: named all the same
+                        pass
+                    try:
+                        link = [str(folder / name), os.readlink(name, dir_fd=handle)]
+                    except OSError:
+                        continue        # gone since
+                    if tuple(link) not in named:
+                        named.add(tuple(link))
+                        pruned.append(link)
         finally:
             os.close(handle)
     enter(root, root, None)
     return sorted(found)
 
 
-def _same(handle: int) -> tuple[int, int]:
-    seen = os.fstat(handle)
+def _same(what, folder: int | None = None) -> tuple[int, int]:
+    """Device and inode of ``what``: an open descriptor, or a name (in ``folder`` when given),
+    a symlink followed."""
+    seen = os.stat(what, dir_fd=folder)
     return seen.st_dev, seen.st_ino
 
 
@@ -208,7 +282,10 @@ def _open(source: pathlib.Path) -> int:
         return os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     root = max(under, key=lambda found: len(found.parts))
     *folders, name = source.relative_to(root).parts
-    handle = os.open(root, _ROOT)
+    try:
+        handle = os.open(root, _ROOT)
+    except FileNotFoundError as exc:    # the walked root, not a file cleaned up below it (#4014)
+        raise OSError(errno.ESTALE, "is gone since it was listed", str(root)) from exc
     try:
         if _same(handle) != _roots[root]:
             raise OSError(errno.ESTALE, "is not the directory that was listed", str(root))
