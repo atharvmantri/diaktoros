@@ -490,7 +490,7 @@ def _write(out: pathlib.Path, chosen: bool, half_moved: dict | None,
         manifest = _manifest(loops, skipped, half_moved)
     ledger = run_supervisor.production_ledger()     # examined before an archive exists
     has_ledger = stat.S_ISREG(backup_walk.kind(ledger, BackupError, follow=True) or 0)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    util.make_dirs(out.parent)
     fd, out = _open_new(out, chosen)
     try:
         # ``closefd=False``: the lock is on ``fd`` and must outlive the stream (see ``using``).
@@ -510,6 +510,8 @@ def _write(out: pathlib.Path, chosen: bool, half_moved: dict | None,
             info.size, info.mtime, info.mode = len(raw), int(time.time()), 0o600
             tar.addfile(info, io.BytesIO(raw))
         os.chmod(out, 0o600)           # still locked: no other run's prune can take it from here
+        os.fsync(fd)                   # whole on disk before a restore overwrites what it holds
+        util.sync_dir(out.parent)
     except BaseException:
         try:
             out.unlink(missing_ok=True)
@@ -621,7 +623,7 @@ def _stage(data, target: pathlib.Path) -> pathlib.Path:
     The file is new, 0600 and of an unpredictable name (``mkstemp``): nothing that was there, a
     planted symlink included, is written through or reused (#3536). Nothing live is touched: ``put_files`` swaps the staged
     files in only once every member has been read and written."""
-    target.parent.mkdir(parents=True, exist_ok=True)
+    util.make_dirs(target.parent)
     fd, name = tempfile.mkstemp(prefix=util.prefix_beside(target, "restore"), dir=target.parent)
     tmp = pathlib.Path(name)
     try:
