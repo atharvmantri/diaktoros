@@ -601,6 +601,43 @@ class NothingChanged(Ledger):
                               migrate.describe(migrate.paused()))
                 self.assertEqual(self.run_cmd(cli.cmd_migrate, dry_run=False)[0], 2)
 
+    def test_a_ctrl_c_as_the_marker_is_rewritten_leaves_it_as_it_was(self):
+        """#4114: before the first live write, yet it said that files may be the archive's."""
+        real, done = migrate.rewrite, []
+
+        def then(info):
+            real(info)
+            if not done:
+                done.append(True)
+                os.kill(os.getpid(), signal.SIGINT)
+        self.stop(migrate, "rewrite", then)
+        self.assertTrue(done)
+        self.assert_migrate_ends_the_pause()
+
+    def test_a_marker_that_cannot_be_rewritten_stops_it_before_it_writes(self):
+        self.stop(migrate, "rewrite", OSError(28, "No space left on device"))
+        self.assertIn("No space left on device; nothing was written", self.said)
+        self.assertIsNone(migrate.paused())
+        self.assertEqual(self.unchanged() == self.before, True)
+
+    def test_what_a_restore_says_to_run_is_what_its_marker_says(self):
+        """Review of #4108, F2: it was worded from the archive's own record, options included."""
+        odd = self.root / "odd.tar.gz"
+        for record, said in (({"restore": ["/b.gz", "--allow-state-dir", "/x"]},
+                              "`hermes dk restore /b.gz --force`"),
+                             ({"untouched": ["/b.gz", "--allow-state-dir", "/x"]}, "`hermes dk migrate`")):
+            with self.subTest(record):
+                self.live([2])
+                odd.unlink(missing_ok=True)
+                tb.rewrite_manifest(self.archive, odd, lambda manifest, record=record: manifest.update(
+                    migrating={"pid": 1, "started": 1, **record}))
+                code, text = self.restore(odd)
+                self.assertEqual(code, 1, text)
+                self.assertIn(f"marker; run {said} to finish", text)
+                self.assertNotIn("--allow-state-dir", text)
+                self.assertIn(said.strip("`"), migrate.describe(migrate.paused()) + migrate.finish(
+                    migrate.migrating()))
+
     def test_a_marker_an_archive_brings_names_no_directory_to_allow(self):
         """An archive is input from outside: what it says to run asks for that again."""
         for half, said in ((["/a b.tar.gz", "--allow-state-dir", "/x"], "`hermes dk restore '/a b.tar.gz' --force`"),

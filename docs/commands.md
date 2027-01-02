@@ -2244,7 +2244,7 @@ An archive is treated as outside input. `restore` refuses it (exit `2`, nothing 
   no such live route; an observer route no restored loop owns is refused, because its
   destination cannot be checked;
 - a live route of the same name belongs to something else (even with `--force`);
-- a run is in flight or uncertain.
+- a run is in flight or uncertain (it prints the command that settles each uncertain one).
 
 ```bash
 hermes dk restore "<archive-file>" --dry-run

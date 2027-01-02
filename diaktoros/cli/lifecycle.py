@@ -800,7 +800,7 @@ def _restore_write(manifest: dict, archive: pathlib.Path, left: dict | None,
     if isinstance(manifest.get("migrating"), dict):
         migrate.keep_paused(manifest["migrating"])      # #1054: the pause these records need
         lines.append("restore: NOT FINISHED — the install is paused by the restored migration "
-                     f"marker; run {migrate.finish(manifest['migrating'])} to finish the move")
+                     f"marker; run {migrate.finish(migrate.migrating() or {})} to finish it")
     if manifest.get("routes"):
         routes.restore_entries(manifest["routes"])
         lines.append(f"restore: {len(manifest['routes'])} route entr(ies) put back")

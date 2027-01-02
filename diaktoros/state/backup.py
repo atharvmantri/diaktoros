@@ -695,8 +695,9 @@ def _put_files(archive: pathlib.Path, manifest: dict, settled: list[dict],
                     found.pop(pathlib.Path(f"{target}-wal"), None)
             restore_undo.require_links(staged)
             made = {tmp: restore_checks.as_found(tmp) for tmp, _ in staged}
-            marker = migrate.restoring()
         try:
+            with nothing_written():
+                migrate.restoring()
             restore_undo.swap_in(staged, undo, found)
             restore_undo.require_untouched(undo, found)
             for tmp, target in ledgers:
@@ -708,7 +709,7 @@ def _put_files(archive: pathlib.Path, manifest: dict, settled: list[dict],
                 raise BackupError(f"restore failed ({exc}) and could not be undone for: "
                                   + "; ".join(left)) from exc
             if not committed:
-                migrate.put_back(marker)
+                migrate.put_back()
             raise
     finally:
         for _, aside in undo if committed else ():

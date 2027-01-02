@@ -324,21 +324,21 @@ def hold(untouched: list[str] | None = None):
         os.close(fd)
 
 
-def restoring() -> dict | None:
+def restoring() -> None:
     """A restore's first live write is next: from here its marker names it under ``restore``, as
-    the one to finish. Returns the marker as it was, for ``put_back``."""
+    the one to finish, and holds what it was (``before``) for ``put_back``."""
     info = migrating()
     if info and info.get("untouched"):
-        rewrite({**info, "restore": info["untouched"], "untouched": None})
-    return info
+        rewrite({**info, "restore": info["untouched"], "untouched": None, "before": info})
 
 
-def put_back(info: dict | None) -> None:
-    """Every live file is as it was before ``restoring``, and so is its marker, ``info``. One that
+def put_back() -> None:
+    """Every live file is as it was before ``restoring``, and so is its marker again. One that
     cannot be written goes on asking for the restore."""
-    if info is not None:
+    before = (migrating() or {}).get("before")
+    if before:
         with contextlib.suppress(OSError):
-            rewrite(info)
+            rewrite(before)
 
 
 def rewrite(info: dict) -> None:
