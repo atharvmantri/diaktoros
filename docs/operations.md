@@ -1013,15 +1013,14 @@ coming there.
 until the ruling lets it go ahead. The notice says so in one sentence that holds after any
 ruling: the fixer merges the base in only once an approved `ACCEPT` releases the head; after any
 other ruling the operator merges the base by hand, unless the ruling sends it back to the fixer.
-The claim still cancels
-(`escalated to adjudication at this head`) a turn queued before the escalation. It starts
-once the adjudicator's `ACCEPT` answers that escalation and the head is approved: by the adjudicator
-on the `ACCEPT`, or by the reviewer. It stays held with no ruling yet, after a `REJECT`, when the
-approval was dismissed or never posted, when the head was escalated again after the `ACCEPT`, or
-when the ruling can't be read. With `adjudicator_approves` off (the default), nothing posts the
-adjudicator's approval, so unless the reviewer's own approval stands at that head, an accepted PR
-that conflicts stays yours: merge the base in by hand. The `update_behind` merge follows the same
-rule.
+The claim still cancels (`escalated to adjudication at this head`) a turn queued before the
+escalation. It starts once the adjudicator's `ACCEPT` answers that escalation and the head is
+approved: by the adjudicator on the `ACCEPT`, or by the reviewer. It stays held with no ruling yet,
+after a `REJECT`, when the approval was dismissed or never posted, when the head was escalated again
+after the `ACCEPT`, or when the ruling can't be read. With `adjudicator_approves` off (the default),
+nothing posts the adjudicator's approval, so unless the reviewer's own approval stands at that head,
+an accepted PR that conflicts stays yours: merge the base in by hand. The `update_behind` merge
+follows the same rule.
 
 **When it is noticed.** A merge into the base is what usually causes a conflict, so the
 reviewer gate, on a PR's merged `closed` event, asks for a conflict-only check about 45 seconds
