@@ -194,9 +194,14 @@ class IssueWrites:
         from .. import fix_hold, run_supervisor, state as state_mod
         from ..run_supervisor import issue_inputs
         st = state_mod.state_for(loop)
+        resubmit = False
         try:
             if kind:
-                fix_hold.check_ask(st, number)         # one open ask; the asks are capped
+                try:
+                    fix_hold.check_ask(st, number)     # one open ask; the asks are capped
+                except fix_hold.AsksSpent:
+                    resubmit = True                    # a plain comment is still taken
+                    raise
             elif operation == "open_pr" and fix_hold.plan_required(
                     st, number, issue_inputs.issue_fix_issue(loop, number)):
                 raise ValueError("this issue needs a plan first: post it with issue_comment "
@@ -205,6 +210,7 @@ class IssueWrites:
                 from .. import fix_batch
                 extra = fix_batch.extra_closing(loop["repo"], body, (number, *self._batch()))
                 if extra:
+                    resubmit = True
                     raise ValueError(
                         "the description closes " + ", ".join(f"#{n}" for n in extra)
                         + ", which this fix is not for: write no closing keyword (`Fixes`, "
@@ -221,8 +227,8 @@ class IssueWrites:
             self.retry_reason = (f"issue fix not pushed, tried again later: {exc}"[:400]
                                  if transient else "")
             self.refusal = "" if transient else str(exc)[:400]
-            raise broker_ipc.ProtocolError(
-                f"{exc}; nothing was written, your one write is unspent") from exc
+            tail = "resubmit" if resubmit else "your one write is unspent"
+            raise broker_ipc.ProtocolError(f"{exc}; nothing was written, {tail}") from exc
         self.retry_reason = self.refusal = ""
 
     def _issue_fix_denied(self, supervisor, exc: broker.BrokerDenied) -> None:

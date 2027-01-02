@@ -728,6 +728,33 @@ class OAuthResolution(OAuthBase):
             self.assertEqual(self.seat("kimi").api_mode, "chat_completions")
             self.assertEqual(self.described("kimi")[0], "warn")
 
+    def test_doctor_reports_legacy_fallback_when_kimi_may_speak_messages_over_a_moved_name(self):
+        # #4018: a seat that only may speak Messages falls back to a usable legacy model too.
+        path = tsm.write_profile(self.home, "kimi", {"default": "kimi-k2.6", "provider": "kimi-coding"})
+        (path / ".env").write_text("KIMI_API_KEY=sk-kimi-FAKE\n")
+        key = self.root / "legacy-key"
+        key.write_text("legacy-key-FAKE")
+        key.chmod(0o600)
+        legacy = {**self.settings, "model": "fallback-model", "key_file": str(key),
+                  "upstream": "https://legacy.test/v1/chat/completions"}
+        loop = {**self.loop, "seats": {**self.loop["seats"], "reviewer": {"profile": "kimi"}}}
+        with self.without("agent.anthropic_message_convert", "normalize_model_name"):
+            self.assertEqual(seat_model.resolve_seat(loop, "reviewer", legacy).origin, "legacy")
+            status, detail, fix = self.described("kimi", legacy)
+            self.assertEqual(status, "warn")
+            self.assertIn("agent.anthropic_message_convert.normalize_model_name", detail)
+            self.assertIn("with a Kimi Code key", detail)
+            self.assertIn("Anthropic Messages API (with a Kimi Code key", detail)
+            self.assertIn("LEGACY runtime model fallback-model", detail)
+            self.assertNotIn("will be held", detail)
+            self.assertIn("update Diaktoros", fix)
+            bad_legacy = {**legacy, "upstream": "http://legacy.test/v1/chat/completions"}
+            status, detail, fix = self.described("kimi", bad_legacy)
+            self.assertEqual(status, "warn")
+            self.assertIn("LEGACY fallback cannot be used either", detail)
+            self.assertIn("will be held", detail)
+            self.assertIn("correct the top-level model/upstream", fix)
+
     def test_a_moved_name_is_weighed_by_the_seat_that_needs_it(self):
         kimi = {"name": "Moon", "base_url": "https://api.kimi.com/coding", "api_key": "k-FAKE",
                 "api_mode": "anthropic_messages"}

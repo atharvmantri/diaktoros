@@ -291,6 +291,30 @@ class History(unittest.TestCase):
             self.assertIn("no test files changed", ci_fix.fix_history(LOOP, 7))
         self.assertEqual(api.call_count, 2)
 
+    def test_the_newest_fix_keeps_its_patch_when_an_older_one_is_large_3967(self):
+        old_head, old_sha = "1" * 40, "2" * 40
+        new_head, new_sha = "3" * 40, "4" * 40
+        rows = [{"head": old_head, "state": "succeeded", "push_confirmed": 1.0},
+                {"head": new_head, "state": "succeeded", "push_confirmed": 2.0}]
+        commits = [{"sha": old_sha, "parents": [{"sha": old_head}]},
+                   {"sha": new_sha, "parents": [{"sha": new_head}]}]
+        line = "+x = 1\n"
+        details = {
+            old_sha: {"files": [{"filename": f"tests/old_{i}.py", "status": "modified",
+                                 "additions": 800, "deletions": 0, "patch": line * 800}
+                                for i in range(6)]},
+            new_sha: {"files": [{"filename": "tests/new_fix.py", "status": "modified",
+                                 "additions": 1, "deletions": 0,
+                                 "patch": "@@ -1 +1 @@\n+newest_change = True"}]},
+        }
+        with mock.patch.object(ci_fix, "rows", return_value=rows), \
+                mock.patch.object(gh, "fetch", return_value=(commits, "")), \
+                mock.patch.object(gh, "api", side_effect=lambda _l, p, **_kw: details[p.rsplit("/", 1)[1]]):
+            text = ci_fix.fix_history(LOOP, 7)
+        self.assertIn("| +newest_change = True", text)
+        self.assertIn("is cut", text)
+        self.assertLess(text.index(f"`{old_sha[:7]}`"), text.index(f"`{new_sha[:7]}`"))
+
     def test_no_ci_fix_push_no_section(self):
         with mock.patch.object(ci_fix, "rows", return_value=[{"head": "a", "state": "failed",
                                                              "push_confirmed": None}]):

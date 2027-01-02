@@ -15,6 +15,7 @@ import io
 import json
 import os
 import shlex
+import re
 import sqlite3
 import sys
 import threading
@@ -26,7 +27,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_backup as tb  # noqa: E402
-from diaktoros import cli, one_shot_action, operator_commands  # noqa: E402
+from diaktoros import cli, config, findings, one_shot_action, operator_commands  # noqa: E402
+from diaktoros import state as state_mod  # noqa: E402
 from diaktoros.gate import failures as gate_failures  # noqa: E402
 from diaktoros.run_supervisor import ledger_schema  # noqa: E402
 from diaktoros.state import backup, backup_pause, migrate, restore_settle  # noqa: E402
@@ -603,6 +605,43 @@ class Settle(tb.Base):
                              done.stderr[-800:])
             self.assertEqual(states(self.db)[run][0], "failed")
 
+    def test_a_restore_stopped_after_its_commit_is_finished_by_what_it_says(self):
+        """#4113: its runs are uncertain by then, and it never printed their commands. The restore
+        it names was refused for them, as was every other way out."""
+        import subprocess
+        real_ledger(self.db, [("r-claim", "claimed", None, None), ("r-run", "running", None, None)])
+        out = self.root / "b.tar.gz"
+        backup.create(out)
+        self.wipe()
+        with mock.patch.object(cli.lifecycle.routes, "restore_entries",
+                               side_effect=OSError(28, "No space left on device")):
+            code, text = self.run_cmd(cli.cmd_restore, file=str(out), dry_run=False, force=False)
+        self.assertEqual(code, 2, text)
+        self.assertIn(f"stays paused until you run `hermes dk restore {out} --force`", text)
+        code, text = self.run_cmd(cli.cmd_restore, file=str(out), dry_run=False, force=True)
+        self.assertEqual(code, 2, text)
+        commands = [line.split(", then: ")[1].replace("REASON", "checked")
+                    for line in text.splitlines() if ", then: " in line]
+        self.assertEqual(len(commands), 2, text)
+        bare = {k: v for k, v in os.environ.items()
+                if k not in ("PYTHONPATH", "HERMES_HOME", "DIAKTOROS_CONFIG_DIR")}
+        for command in commands:
+            subprocess.run(["bash", "-c", command], cwd=self.root, capture_output=True, text=True,
+                           timeout=60, env=bare, check=True)
+        code, text = self.run_cmd(cli.cmd_restore, file=str(out), dry_run=False, force=True)
+        self.assertEqual((code, migrate.paused()), (1, None), text)       # 1: uncertain again
+
+    def test_only_an_uncertain_run_gets_a_command_in_the_refusal(self):
+        """#4118: one in flight is waited for, and a finished one has nothing to settle."""
+        real_ledger(self.db, [])
+        out = self.root / "b.tar.gz"
+        backup.create(out)
+        real_ledger(self.db, [(f"r-{state}", state, None) for state in (
+            "uncertain", "claimed", "running", "failed", "done")])
+        code, text = self.run_cmd(cli.cmd_restore, file=str(out), dry_run=False, force=True)
+        self.assertEqual(code, 2, text)
+        self.assertEqual(re.findall(r"\br-\w+", text), ["r-uncertain"] * 2, text)  # line, command
+
     def test_the_printed_command_survives_a_ledger_path_a_shell_would_split(self):
         # Round 4, F5: the path was interpolated bare, so a space split it into arguments and a
         # shell character ran. The command restore prints (``command``, as settled_lines prints
@@ -720,6 +759,29 @@ class Settle(tb.Base):
         self.assertIn("restore: mismatch — one's fixer queue holds #7 @ aaaaaaa, which run r-ok "
                       "already finished; check it before the queue starts it again", text)
         self.assertNotIn("#8 @", text)
+
+    def test_a_turn_that_ends_during_the_copy_is_in_flight_in_the_ledger_and_named(self):
+        """#3173: the ledger is snapshotted before the files are read. The other way round, this
+        turn's review would be finished in the ledger and its findings nowhere, without a word."""
+        loop = config.load_id("one")
+        st = state_mod.state_for(loop)
+        st.findings_put(3, {"findings": {}, "last_head": "b" * 40, "last_review": 1})
+        real_ledger(self.db, [("r-rev", "running", None)])
+        snapshot = backup._snapshot_ledger
+
+        def then_it_ends(*a):
+            snapshot(*a)
+            findings.record(loop, 7, "a" * 40, "F1 [correctness]: x.py:1: wrong\n", review=99)
+            with contextlib.closing(sqlite3.connect(self.db)) as con, con:
+                con.execute("UPDATE runs SET state='succeeded'")
+        out = self.root / "b.tar.gz"
+        with mock.patch.object(backup, "_snapshot_ledger", then_it_ends):
+            backup.create(out)
+        self.wipe()
+        _code, text = self.run_cmd(cli.cmd_restore, file=str(out), dry_run=False, force=True)
+        self.assertEqual(states(self.db)["r-rev"][0], "uncertain")
+        self.assertIn("restore: run r-rev for owner/one#7 (fixer) was in flight", text)
+        self.assertEqual(st.findings_get(7).get("last_review"), 99, "what it wrote is there")
 
     def test_the_archive_itself_is_left_as_taken(self):
         real_ledger(self.db, self.ROWS)

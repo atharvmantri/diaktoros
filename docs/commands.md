@@ -2052,6 +2052,13 @@ directory left out is named: `backup` prints a `left out (N cache directories ..
 the manifest lists them with a trailing `/`. A symlink in such a directory is never reached,
 and a cache directory that is itself a symlink is named and not followed.
 
+A symlink below a directory the backup archives is not followed either, whatever it points to,
+so what is behind it is not in the archive unless the backup reaches it another way. Each one
+is named, with where it points: `backup` prints a `left out (N symlink(s) ...)` line and the
+manifest lists it as a `[path, target]` pair. Back up what it points to yourself, unless that is in the
+archive already. The one link that is not named is one that leads to another loop's state
+directory, which is archived as that loop's.
+
 It also leaves out the plugin's empty lock files directly in a state directory and the temp files
 a writer holds open (see the `*.lock` row in [State files](configuration.md#state-files)). A file
 that is listed but removed before it is read (for example under a loop's `artifacts/<n>/` by
@@ -2060,7 +2067,8 @@ cannot be read (no permission, an I/O error) fails the backup before anything is
 pruned. That covers the loop files, the ledger, the route registry and the scheduler's job store
 as well: only one that is not there counts as missing, and a registry or job store that is not
 valid JSON fails the backup too. A loop's state directory that is a symlink (moved to another
-disk and linked back) is backed up under its usual path. A symlink whose target is not there (the
+disk and linked back) is backed up under its usual path. A linked settings file
+(`diaktoros-runtime.json`, `state/diaktoros-pacing.json`, or `diaktoros-host.json`) stops the backup and names the link; `migrate` stops too, and so does a `restore` that would overwrite anything, because each makes its own backup first. Their dry runs say so. A symlink whose target is not there (the
 disk is not mounted) is not "not there": it fails the backup, naming the link. Two names of one file (a hard link) are each stored with their own copy of the bytes. The manifest lists each temp and vanished
 file it skipped, and both `backup` and `migrate`'s automatic backup print a `left out` line with
 their count and the first five names; the manifest has the rest. The empty lock files are
@@ -2088,7 +2096,8 @@ on the file, which a filesystem without `flock` does not give. `migrate`'s autom
 prunes with the default of 10. `--keep` is a per-run flag, not a plugin setting, so a scheduled
 backup must pass it to use another count; there is no output-directory setting.
 
-`--verify` reads every member the manifest names, and the whole gzip stream, to its end (so a cut
+`--verify` reads every member a restore would put back (the last one, where the manifest lists a path
+twice), and the whole gzip stream, to its end (so a cut
 or damaged gzip trailer is caught even when every member reads), and runs SQLite's `PRAGMA
 integrity_check` on a temporary copy of the ledger snapshot (deleted afterwards). Exit `0` if the
 archive reads back, `2` with each problem
@@ -2098,12 +2107,28 @@ bytes are restorable, not that restoring is safe here (paths, routes, secrets): 
 --dry-run` does both. It cannot check that the token files exist, since they are not in the
 archive; `restore` lists those.
 
+An archive is also refused for how much it holds, before it is expanded, by `--verify`, the dry
+run and the restore alike. The refusal names the limit and the size found. The limits are far
+above any real backup (one made before v0.9.0 holds caches of several GiB a loop, and still
+restores): 64 GiB for everything a restore would write (a file counts once for each path the
+archive gives it), 16 GiB for one file, a million files, 256 MiB for the manifest (and no more
+values in it than that many files need), 1 MiB for a
+loop file, and 1 MiB for a tar header that carries a long name (256 MiB for all of them, and no
+more than four in a row). The manifest and the loop files must be regular files in the archive,
+not links, and a sparse member or a global pax header is refused (`backup` writes neither). `backup` itself warns, naming the file or the limit,
+when what it has just written is over one of these.
+
+Within those limits, an archive is still refused when the disk has no room for it, with what is
+free and what is needed: `--verify` needs room for its largest file in the temp directory, and
+a restore (the dry run too) needs room on each filesystem for all the files it stages there,
+a file counting once however many loops share it.
+
 <!-- flags:backup -->
 | flag | value | default | what it does |
 | --- | --- | --- | --- |
 | `--out` | `FILE` |  | where to write it (default: $HERMES_HOME/backups/…); never overwrites a file |
 | `--keep` | `N` |  | after a backup to the default place, keep the newest N archives written there and delete older ones; 0 keeps all (default: 10). Archives written with --out, before this existed, or by hand are never counted or deleted |
-| `--verify` | `FILE` |  | write nothing: read this archive back (manifest, every member, the ledger snapshot's SQLite integrity check) and report whether it is restorable (exit 2 if not) |
+| `--verify` | `FILE` |  | write nothing: read this archive back (manifest, every member a restore puts back, the ledger snapshot's SQLite integrity check) and report whether it is restorable (exit 2 if not) |
 <!-- /flags -->
 
 ### restore
@@ -2151,16 +2176,20 @@ uses now, the restore is refused and names it: move it aside first. A dry run is
 (it does not check `install.lock`, nor try the hard links below).
 A file another program writes at a target while the restore runs is not overwritten either, nor are
 rows it adds to the run ledger: the restore stops with exit `2` and leaves them (it needs hard
-links for that, and is refused where a file cannot have one). Close any other program that has the
-run ledger open first. One that is still open can no longer use it, and SQLite tells it `file is
-not a database` (`database is locked` while the restore runs); but one that had not read anything
-yet can still damage the restored ledger, once that is in use. A hard link you made to the ledger
-is the same file, so it cannot be read after the restore either: keep a copy with `hermes dk backup`
-instead. A restore onto an install with nothing to overwrite takes no such backup.
+links for that, and is refused where a file cannot have one). A program that has the run ledger
+open can stay open: it goes on with the restored rows. While it is writing to the ledger the restore
+is refused (`another program has ... locked`). A restore onto an install with nothing to overwrite
+takes no such backup.
 The files are then put back all or none: every member is first written to a temp file
 beside its target, and only when all of them are written are they swapped in; if a swap fails,
 the files already swapped are put back as they were, but for one another program has written
-since: that one stays, and the message names where your original is. A run the archive caught in flight
+since: that one stays, and the message names where your original is. The run ledger goes last: its
+rows are copied into the live file in one SQLite transaction, and once that commits nothing is put
+back. A restore that is stopped before it (killed, or a power loss) can leave the archive's files
+beside the old ledger: the install then stays paused, the watchdog says so with the command that
+finishes the restore, and `migrate` refuses until it has run. One that stopped with nothing changed
+(before its first live write, or with everything put back) stays paused too, until you run it again
+or `migrate`, which ends the pause without it. A run the archive caught in flight
 (claimed, launching or running) is put back as uncertain, never to be replayed: it may have
 written to GitHub, a claimed one too (its worker may have launched it after the copy began). Each
 holds its seat, and nothing more runs in that seat, until you check what it wrote on GitHub and
@@ -2184,9 +2213,20 @@ An archive is treated as outside input. `restore` refuses it (exit `2`, nothing 
   the first symlink on the path. When that link is a directory of this install's (a loop's state
   directory, or a directory below the Hermes home) it says so once, with where the link points
   and what to do: move the link aside and restore again, which writes the archive's files for
-  that directory to an ordinary directory there. No such advice is given for any other link,
-  the Hermes home itself included: an archive does not hold what else is behind it. On a machine
-  without the link a restore makes the ordinary directory by itself;
+  that directory to an ordinary directory there. Anything else that was in the directory stays
+  where the link pointed. When the link's target is not there (its disk is gone), or a link
+  further down the path points to nothing, it says that too, and the same way out holds: moving
+  the outermost link aside clears the whole path. A target that is there and cannot be reached
+  (no permission) is refused with that reason instead. No such advice is given for any other link, the Hermes home
+  itself included, nor for a link to a single file. On a machine without the link a restore
+  makes the ordinary directory by itself;
+- the live route registry, or the scheduler's job store, is there and cannot be read (not
+  JSON, no permission). The job store is read whenever the archive has a watchdog job or the
+  restore overwrites anything, in the dry run as in the restore. Repair the file, or move it aside and restore again; with the registry
+  moved aside, the restore writes its routes into a new one. Moving either aside has a cost the
+  message names: the registry also holds the routes that are not this plugin's, and the job
+  store every other scheduled job on the host. The archive holds neither, so put them back
+  afterwards;
 - a loop's state directory lies outside the Hermes home (a custom `state_dir`) and you did not
   name it with `--allow-state-dir DIR`. **The directory comes from the archive**, not from this
   machine, so check it in the dry run before you allow it. Only the exact directory you name is
@@ -2205,7 +2245,7 @@ An archive is treated as outside input. `restore` refuses it (exit `2`, nothing 
   no such live route; an observer route no restored loop owns is refused, because its
   destination cannot be checked;
 - a live route of the same name belongs to something else (even with `--force`);
-- a run is in flight or uncertain.
+- a run is in flight or uncertain (it prints the command that settles each uncertain one).
 
 ```bash
 hermes dk restore "<archive-file>" --dry-run
@@ -2215,7 +2255,7 @@ hermes dk restore "<archive-file>"
 <!-- flags:restore -->
 | flag | value | default | what it does |
 | --- | --- | --- | --- |
-| `--dry-run` |  |  | report what would be restored and overwritten, and read the archive back (every member, the ledger's integrity); write nothing |
+| `--dry-run` |  |  | report what would be restored and overwritten, and read the archive back (every member it puts back, the ledger's integrity); write nothing |
 | `--force` |  |  | overwrite existing state (refused without it) |
 | `--allow-state-dir` | `DIR` (repeatable) |  | write this loop state directory, which the archive declares outside the Hermes home (the dry run lists them; repeat per directory) |
 <!-- /flags -->

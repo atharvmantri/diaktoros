@@ -117,6 +117,15 @@ class Ledger(unittest.TestCase):
                         "created,confirmed) VALUES(?,?,?,?,?,?,?)",
                         (run_id, "confirmed", "{}", 1, verdict, at, at))
 
+    def test_a_pending_run_that_kept_its_ci_hold_still_counts_as_held(self):
+        # #4061: ``recover`` moves a due CI hold to pending and keeps its line; ``now`` and
+        # ``ledger`` must agree with ``_why``. An ordinary pending row stays pending.
+        self.row("reviewer", "pending", NOW - 30, error="held: waiting for CI on aaaaaaa")
+        self.row("reviewer", "pending", NOW - 20)
+        counts = stats.now(self.db, REPO, at=NOW)["counts"]
+        self.assertEqual((counts.get("held"), counts.get("pending")), (1, 1))
+        self.assertEqual(stats.ledger(self.db, REPO, NOW - DAY)["reviewer"]["held"], 1)
+
     def test_report_window_trends_models_and_stuck(self):
         since, loop = NOW - 7 * DAY, {"repo": REPO, "id": "w"}
         self.row("reviewer", "succeeded", NOW - 1000, NOW - 990, NOW - 900, error=SECRET)  # d1

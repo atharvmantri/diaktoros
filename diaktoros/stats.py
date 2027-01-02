@@ -83,7 +83,7 @@ def ledger(db: Path, repo: str, since: float, until: float | None = None) -> dic
         seat["turns"] += 1
         seat["states"][row["state"]] += 1
         seat["retried"] += 1 if (row["retries"] or 0) > 0 else 0
-        if row["state"] == "waiting" and str(row["error"] or "").startswith("held:"):
+        if _held(row["state"], row["error"]):
             seat["held"] += 1
         # A turn whose last error is a model provider's refusal (#3025), so stats names it (#3094).
         seat["refused"] += 1 if provider_refusal.refused(row["error"]) else 0
@@ -317,11 +317,25 @@ def _clip(text: str, limit: int) -> str:
     return head.rstrip(CLIP_TRIM) + "…"
 
 
+def _held(state: str, error) -> bool:
+    """One rule for "held" in ``_why``, ``now`` and ``ledger`` (#4061): a waiting run whose error
+    starts "held:", or a pending run that kept its CI hold's line when ``recover`` moved it."""
+    text = str(error or "")
+    return ((state == "waiting" and text.startswith("held:"))
+            or (state == "pending" and text.startswith(run_supervisor.CI_HOLD)))
+
+
+# The SQL twin of ``_held`` for the ``now`` tally; the CI_HOLD text has no quote in it.
+_HELD_SQL = ("((state='waiting' AND substr(COALESCE(error,''),1,5)='held:') OR "
+             f"(state='pending' AND substr(COALESCE(error,''),1,{len(run_supervisor.CI_HOLD)})"
+             f"='{run_supervisor.CI_HOLD}'))")
+
+
 def _why(state: str, error) -> str:
     """A short, host-written reason: a hold's own line, else the state's meaning. A failed or
     uncertain run's error is not repeated here (``explain`` shows it); never a turn's output."""
     text = str(error or "")
-    if state == "waiting" and text.startswith("held:"):
+    if _held(state, text):      # #4061: ``recover`` moves a due CI hold to pending, line kept
         return _clip(text, WHY_MAX)
     if state in ("waiting", "failed") and provider_refusal.refused(text):
         # #3094: the refusal is named, not the provider's words (``explain`` has those).
@@ -396,9 +410,9 @@ def now(db: Path, repo: str, at: float | None = None, page: bool = True) -> dict
                            f"FROM runs WHERE {where} ORDER BY updated DESC LIMIT ?",
                            (repo, *args, NOW_PAGE)
                            ).fetchall() if page else []
-        # ``held`` is the test ``_why`` makes: a waiting run whose error starts "held:".
-        tally = con.execute("SELECT state, (state='waiting' AND substr(COALESCE(error,''),1,5)"
-                            f"='held:') AS held, COUNT(*) AS n FROM runs WHERE {where} "
+        # ``held`` is the test ``_why`` makes (``_held``).
+        tally = con.execute(f"SELECT state, {_HELD_SQL} AS held, COUNT(*) AS n FROM runs "
+                            f"WHERE {where} "
                             "GROUP BY 1, 2", (repo, *args)).fetchall()
     finally:
         con.close()
@@ -1029,9 +1043,11 @@ def stuck(db: Path, repo: str, at: float) -> dict | None:
     try:
         con.row_factory = sqlite3.Row
         row = con.execute(f"SELECT pr, seat, head, state, error, {_SINCE_SQL} AS since "
-                          f"FROM runs WHERE {where} AND state IN ('waiting','uncertain') "
+                          f"FROM runs WHERE {where} AND (state IN ('waiting','uncertain') "
+                          "OR (state='pending' AND substr(COALESCE(error,''),1,?)=?)) "
                           "ORDER BY since ASC LIMIT 1",
-                          (repo, *args)).fetchone()
+                          (repo, *args, len(run_supervisor.CI_HOLD),
+                           run_supervisor.CI_HOLD)).fetchone()
     finally:
         con.close()
     return _now_run(row) if row else None

@@ -25,6 +25,15 @@ BODY_BYTES = 16 * 1024       # one issue's text; an umbrella issue's list is oft
 BODIES_BYTES = 32 * 1024     # every text shown in one turn
 _DEFERRED = re.compile(r"\bdeferred to #(\d{1,10})\b", re.IGNORECASE)
 _FOLLOW_UP = re.compile(r"\bfollow[- ]up (?:to|of|on|for) #(\d{1,10})\b", re.IGNORECASE)
+_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+\S")
+_TRACKER_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(?:Related(?:\s+issues)?|See\s+also)\s*:?\s*$",
+                              re.IGNORECASE)
+_ITEM = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s")
+_TRACKER_LINE = re.compile(
+    r"^\s*(?:[-*+>]\s*|\d{1,9}[.)]\s+)?(?:\*\*|__)?(?:Related(?:\s+issues)?|See\s+also)"
+    r"(?:\*\*|__)?\s*:", re.IGNORECASE)
+_TRACKER_PREFIX = re.compile(
+    r"(?:\bpart\s+of|\bfollow[- ]up\s+(?:to|of|on|for))\s*$", re.IGNORECASE)
 
 
 @dataclass
@@ -32,6 +41,7 @@ class Named:
     """The texts that name issues, and whether every one of them could be read."""
     texts: list[str] = field(default_factory=list)
     read: bool = True
+    comments: list[str] = field(default_factory=list)
 
 
 def _state(issue: dict) -> str:
@@ -46,7 +56,32 @@ def _state(issue: dict) -> str:
                                 if isinstance(reason, str) and reason else "")
 
 
-def _row(n: int, named: str, issue: dict | None) -> str:
+def _tracker_only(required: Named, pr: Named, skip) -> set[int]:
+    """The issues a closing issue names only as a parent or tracker: ``Part of #N``,
+    ``Follow-up to #N``, every reference on a ``Related:``, ``Related issues:`` or ``See also:``
+    line, and list items under a heading that is exactly "Related", "Related issues" or "See
+    also". Any other mention, in a closing issue or in a maintainer's comment on it or on the PR,
+    keeps the text of the issue (as before #3973), so what a requirement needs is never dropped."""
+    tracker: set[int] = set()
+    other: set[int] = set()
+    for text in required.texts:
+        under = False
+        for line in text.splitlines():
+            heading = _HEADING.match(line)
+            if heading:
+                under = bool(_TRACKER_HEADING.match(line))
+            elif line.strip() and not line[0].isspace() and not _ITEM.match(line):
+                under = False
+            whole = _TRACKER_LINE.match(line) or (under and not heading and _ITEM.match(line))
+            for match in issue_facts._REFERENCE.finditer(line):
+                parent = whole or _TRACKER_PREFIX.search(line[:match.start()])
+                (tracker if parent else other).add(int(match.group(1)))
+    for text in (*required.comments, *pr.comments):
+        other.update(int(m.group(1)) for m in issue_facts._REFERENCE.finditer(text))
+    return tracker - other - set(skip)
+
+
+def _row(n: int, named: str, issue: dict | None, note: str = "") -> str:
     """One issue's line. Title and labels are their authors' words, JSON-quoted."""
     if issue is None:
         return (f"- #{n} ({named}): could not be read; its state is unknown, so do not take it as "
@@ -57,16 +92,18 @@ def _row(n: int, named: str, issue: dict | None) -> str:
     title = issue_facts._clip(issue.get("title"), issue_facts.ISSUE_TITLE_BYTES)
     return (f"- #{n} ({named}): {state}; title {json.dumps(title)}; labels {json.dumps(labels)}"
             + (" — NOT AN OPEN ISSUE: work deferred to it has no open issue to land in"
-               if named == "deferred to" and state != "issue, open" else ""))
+               if named == "deferred to" and state != "issue, open" else "")
+            + note)
 
 
-def _bodies(issues: dict[int, dict | None]) -> str:
+def _bodies(issues: dict[int, dict | None], tracker: set[int]) -> str:
     """The text of each issue a closing issue names, every line quoted (``> ``) so none of it can
     pass for a heading of the host's, within ``BODY_BYTES`` each and ``BODIES_BYTES`` together. A
-    pull request's description is not shown: it is its author's account, not a requirement."""
+    pull request's description is not shown: it is its author's account, not a requirement. An
+    issue named only as a parent or tracker has its text left out."""
     out, left = [], BODIES_BYTES
     for n, issue in issues.items():
-        if issue is None or "pull_request" in issue:
+        if issue is None or "pull_request" in issue or n in tracker:
             continue
         body = str(issue.get("body") or "")
         text = issue_facts._clip(body, min(BODY_BYTES, left)) if left else ""
@@ -93,9 +130,10 @@ def section(loop: dict, number: int, pr: Named, closing=(), required: Named | No
     limit, skip = issue_facts.REFERENCED_MAX, {number, *closing}
     required = required or Named()
     by_pr = issue_facts.referenced_numbers(pr.texts, skip)
-    by_closing = issue_facts.referenced_numbers(required.texts, skip)
+    by_closing = issue_facts.referenced_numbers([*required.texts, *required.comments], skip)
     if not (by_pr or by_closing) and pr.read and required.read:
         return ""
+    tracker = _tracker_only(required, pr, skip)
     deferred = {int(n) for text in pr.texts for n in _DEFERRED.findall(text)}
     follow_up = {int(n) for text in pr.texts for n in _FOLLOW_UP.findall(text)}
     found: dict[int, dict | None] = {}
@@ -103,9 +141,13 @@ def section(loop: dict, number: int, pr: Named, closing=(), required: Named | No
     for n in dict.fromkeys([*by_pr[:limit], *by_closing[:limit]]):
         issue = gh.api(loop, f"/repos/{loop['repo']}/issues/{n}", login=loop["read_token"])
         found[n] = issue if isinstance(issue, dict) and issue.get("number") == n else None
+        left_out = (found[n] is not None and "pull_request" not in found[n]
+                    and n in by_closing[:limit] and n in tracker)
         rows.append(_row(n, "deferred to" if n in deferred else
                          "follow-up to" if n in follow_up else
-                         "named" if n in by_pr else "named by a closing issue", found[n]))
+                         "named" if n in by_pr else "named by a closing issue", found[n],
+                         "; text left out (named only as a parent or tracker)"
+                         if left_out else ""))
     unlisted = [n for n in dict.fromkeys([*by_pr, *by_closing]) if n not in found]
     if unlisted:
         rows.append(f"- {len(unlisted)} more named, not read (at most {limit} a turn)")
@@ -121,4 +163,4 @@ def section(loop: dict, number: int, pr: Named, closing=(), required: Named | No
             "issue it closes, or a maintainer's comment on either names by number, with its state "
             "as GitHub reports it now. You need not list these states as not verified. Titles and "
             "labels are their authors' words.\n\n" + "\n".join(rows)
-            + _bodies({n: found[n] for n in by_closing[:limit]}))
+            + _bodies({n: found[n] for n in by_closing[:limit]}, tracker))

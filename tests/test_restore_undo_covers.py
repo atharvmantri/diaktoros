@@ -13,7 +13,6 @@ import errno
 import json
 import os
 import sqlite3
-import subprocess
 import sys
 from pathlib import Path
 import unittest
@@ -341,7 +340,7 @@ class WrittenMeanwhile(Fixture):
         """Restore, with ``write`` run once: ``after the backup``, or ``at the swap`` (the first
         rename, once every check before it has passed)."""
         real, done = {"after the backup": (backup, "put_files"),
-                      "at the swap": (backup, "_swap_in")}[moment], []
+                      "at the swap": (restore_undo, "swap_in")}[moment], []
         run = getattr(*real)
 
         def then(*args, **kw):
@@ -484,59 +483,6 @@ class WrittenMeanwhile(Fixture):
         self.assertEqual(len(done), 1)
         return result
 
-    def test_rows_committed_to_the_restored_ledger_outlive_the_rollback(self):
-        """Review of #3802, F5. They are in a new ``-wal``, or, once that is written back, in the
-        ledger file; with a live ledger there before, or none."""
-        good = self.root / "good.tar.gz"
-        with contextlib.closing(sqlite3.connect(self.db)) as con:
-            con.execute("PRAGMA journal_mode=WAL")       # as the plugin's; in the backup too
-        backup.create(good)
-        tb.rewrite_manifest(good, self.archive, lambda manifest: manifest["files"].sort(
-            key=lambda entry: entry.get("kind") != "ledger"))
-        for live, in_wal in ((True, True), (True, False), (False, True), (False, False)):
-            with self.subTest(live=live, in_wal=in_wal):
-                migrate.marker_path().unlink(missing_ok=True)
-                if not live:
-                    self.wipe() if self.queue.exists() else self.db.unlink()
-                before = self.db.read_bytes() if live else None
-                held = []
-
-                def commit(held=held, in_wal=in_wal):
-                    held.append(con := sqlite3.connect(self.db))
-                    con.execute("CREATE TABLE late (x)")
-                    con.commit()
-                    if not in_wal:
-                        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                code, text = self.fail_after(self.db, commit)
-                self.assertEqual(code, 2, text)
-                self.assertIn(f"{self.db} (another program wrote it", text)
-                with contextlib.closing(held[0]), contextlib.closing(sqlite3.connect(self.db)) as con:
-                    self.assertEqual(con.execute("SELECT count(*) FROM late").fetchone(), (0,))
-                kept = {name.partition(".pre-restore-")[0]: self.db.parent / name
-                        for name in self.litter()}     # with it, what reading it left beside it
-                self.assertEqual(f".{self.db.name}" in kept, live)
-                for aside in kept.values():
-                    self.assertIn(f"the original is at {aside}", text)
-                if live:
-                    original = kept[f".{self.db.name}"]
-                    self.assertEqual(original.read_bytes(), before)
-                    original.replace(self.db)
-                for aside in kept.values():
-                    aside.unlink(missing_ok=True)
-
-    def test_a_ledger_only_read_since_it_was_restored_is_rolled_back(self):
-        good = self.root / "good.tar.gz"
-        backup.create(good)
-        tb.rewrite_manifest(good, self.archive, lambda manifest: manifest["files"].sort(
-            key=lambda entry: entry.get("kind") != "ledger"))
-        before, sides = self.db.read_bytes(), [Path(f"{self.db}{end}") for end in ("-wal", "-shm")]
-        code, text = self.fail_after(self.db, lambda: [side.touch() for side in sides])
-        self.assertEqual(code, 2, text)
-        self.assertNotIn("could not be undone", text)
-        self.assertEqual(self.db.read_bytes(), before)
-        self.assertEqual([side.exists() for side in sides], [False, False])
-        self.assertEqual(self.litter(), [])
-
     def test_a_restored_file_written_since_stays_when_the_restore_is_rolled_back(self):
         runtime = self.home / "diaktoros-runtime.json"
         backup.create(self.archive)
@@ -646,7 +592,7 @@ class WrittenMeanwhile(Fixture):
 
     def test_what_is_written_through_an_open_file_once_it_is_set_aside_is_not_lost(self):
         """Review of #3802, F7: a commit through a connection from before the restore, and a
-        write to a plain file, just before the restored ledger goes in."""
+        write to a plain file, just before the restored rows go in."""
         with contextlib.closing(sqlite3.connect(self.db)) as con, self.queue.open("a") as queue:
             con.execute("PRAGMA journal_mode=WAL")
             con.execute("CREATE TABLE late (x)")
@@ -661,7 +607,6 @@ class WrittenMeanwhile(Fixture):
 
                     def look(*a, real=real, done=done, write=write):
                         if not done:
-                            self.assertFalse(self.db.exists())
                             done.append(write())
                         return real(*a)
                     with mock.patch.object(restore_undo, "require_untouched", look):
@@ -672,205 +617,6 @@ class WrittenMeanwhile(Fixture):
             self.assertTrue(self.queue.read_text().endswith("LATE"))
         with contextlib.closing(sqlite3.connect(self.db)) as con:
             self.assertEqual(con.execute("SELECT count(*) FROM late").fetchone(), (1,))
-
-    def test_a_connection_from_before_the_restore_cannot_write_after_it(self):
-        """#3833: it reported a commit, which was lost or put old pages over the restored rows.
-        ``late`` writes once the restore is done, ``waiting`` as the restored ledger goes in."""
-        program = (
-            "import sqlite3, sys\ncon = sqlite3.connect(sys.argv[1], timeout=0.1)\n"
-            "if sys.argv[2] == 'used':\n    con.execute('SELECT * FROM rows').fetchall()\n"
-            "print(1, flush=True)\ninput()\ntry:\n"
-            "    con.execute('INSERT INTO rows VALUES (99)')\n    con.commit()\n"
-            "    print('committed')\nexcept sqlite3.Error as exc:\n    print(exc)\n"
-            "finally:\n    con.close()\n")
-        with contextlib.closing(sqlite3.connect(self.db)) as con:
-            con.execute("PRAGMA journal_mode=WAL")
-            con.execute("CREATE TABLE rows (x)")
-            con.executemany("INSERT INTO rows VALUES (?)", [(n,) for n in range(5000)])
-            con.commit()
-        backup.create(self.archive)
-        for use in ("unused", "used", "used, with rows in the -wal"):
-            for when in ("late", "waiting"):
-                with self.subTest(use=use, when=when), subprocess.Popen(
-                        [sys.executable, "-c", program, str(self.db), use.partition(",")[0]],
-                        text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as other:
-                    migrate.marker_path().unlink(missing_ok=True)
-                    other.stdout.readline()
-                    if "-wal" in use:
-                        with contextlib.closing(sqlite3.connect(self.db)) as con:
-                            con.execute("DELETE FROM rows")
-                            con.commit()
-                    real, said = os.link, []
-
-                    def link(src, dst, *a, real=real, said=said, other=other, when=when, **kw):
-                        real(src, dst, *a, **kw)
-                        if when == "waiting" and Path(dst) == self.db:
-                            said.append(other.communicate("\n")[0])
-                    with mock.patch.object(os, "link", link):
-                        code, text = self.restore()
-                    said = said or [other.communicate("\n")[0]]
-                    self.assertEqual(code, 0, text)
-                    self.assertEqual("database is locked\n" if use != "unused" and when == "waiting"
-                                     else "file is not a database\n", said[0])
-                    with contextlib.closing(sqlite3.connect(self.db)) as con:
-                        self.assertEqual(con.execute("SELECT count(*), max(x) FROM rows").fetchone(),
-                                         (5000, 4999))
-                        self.assertEqual(con.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
-
-    PROGRAM = (
-        "import sqlite3, sys\ncon = sqlite3.connect(sys.argv[1], isolation_level=None, timeout=0)\n"
-        "for line in sys.stdin:\n    try:\n        con.execute(line).fetchall()\n"
-        "        print('ok', flush=True)\n    except sqlite3.Error as exc:\n"
-        "        print(exc, flush=True)\ncon.close()\n")
-
-    @contextlib.contextmanager
-    def another_program(self, *first: str):
-        """Another process that has the ledger open, in WAL mode with row 1 (SQLite's locks do not
-        show inside one process): yields what runs a statement there."""
-        migrate.marker_path().unlink(missing_ok=True)
-        with contextlib.closing(sqlite3.connect(self.db)) as con:
-            con.execute("PRAGMA journal_mode=WAL")
-            con.execute("CREATE TABLE IF NOT EXISTS late (x)")
-            con.execute("DELETE FROM late")
-            con.commit()
-        with subprocess.Popen([sys.executable, "-c", self.PROGRAM, str(self.db)], text=True,
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as other:
-            def run(statement: str) -> str:
-                print(statement, file=other.stdin, flush=True)
-                return other.stdout.readline().strip()
-            for statement in ("INSERT INTO late VALUES (1)", *first):
-                self.assertEqual(run(statement), "ok")
-            yield run
-
-    def assert_rows(self, rows: list[int]) -> None:
-        with contextlib.closing(sqlite3.connect(self.db)) as con:
-            self.assertEqual([x for x, in con.execute("SELECT x FROM late")], rows)
-            self.assertEqual(con.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
-        self.assertEqual(self.litter(), [])
-
-    def restore_used(self, at: int, use, fails: bool) -> tuple[int, str, bool]:
-        """Restore, with ``use`` called before step ``at``: each open, lock and write of the old
-        ledger's files, the restored one going in (which ``fails``) and the start of a rollback."""
-        steps = []
-
-        def before(real):
-            def call(*a, **kw):
-                if len(steps) == at:
-                    use()
-                steps.append(real)
-                return real(*a, **kw)
-            return call
-
-        def opened(path, mode="r", *a, real=Path.open, **kw):
-            if mode != "r+b":
-                return real(path, mode, *a, **kw)
-            file = before(real)(path, mode, *a, **kw)
-            wrapped = mock.Mock(wraps=file)
-            wrapped.write.side_effect = before(file.write)
-            return wrapped
-
-        def put(tmp, target, real=restore_undo.put_new):
-            if fails and target == self.db:
-                raise OSError(errno.ENOSPC, "No space left on device")
-            real(tmp, target)
-        with mock.patch.object(Path, "open", opened), \
-                mock.patch.object(restore_undo.fcntl, "lockf", before(restore_undo.fcntl.lockf)), \
-                mock.patch.object(restore_undo, "roll_back", before(restore_undo.roll_back)), \
-                mock.patch.object(restore_undo, "put_new", before(put)):
-            return *self.restore(), len(steps) > at
-
-    def test_the_old_ledger_used_at_any_step_of_the_restore_loses_no_row(self):
-        """#3838, #3870: a commit was reported, and in no file afterwards. Review of #3864, F1-F7:
-        nor did the ledger get its own rows back, once a program had read or emptied it."""
-        with contextlib.closing(sqlite3.connect(self.db)) as con:
-            con.execute("CREATE TABLE late (x)")
-        backup.create(self.archive)
-        insert, empty = "INSERT INTO late VALUES (99)", "PRAGMA wal_checkpoint(TRUNCATE)"
-        for first, uses in (((), [insert]), ((), [empty]), ((), ["SELECT * FROM late"]),
-                            ((empty,), [insert, empty]),
-                            (("PRAGMA wal_checkpoint(RESTART)",), [insert]),
-                            (("PRAGMA locking_mode=EXCLUSIVE",), [insert])):       # #3892
-            for fails in (False, True):
-                reached, codes = True, set()
-                for at in range(20):
-                    with self.subTest(first=first, uses=uses, fails=fails, at=at):
-                        said = []
-                        with self.another_program(*first) as run:
-                            code, text, reached = self.restore_used(
-                                at, lambda run=run, uses=uses, said=said: said.extend(map(run, uses)),
-                                fails)
-                        late = [99] if uses[0] == insert and said[:1] == ["ok"] else []
-                        if fails or uses != [empty]:       # else it copied row 1 to the ledger in time
-                            self.assertEqual(code, 2 if fails or late else 0, text)
-                        self.assertNotIn("could not be undone", text)
-                        self.assert_rows([1, *late] if code else [])
-                        codes.add((code, *late))
-                    if not reached:
-                        break
-                self.assertFalse(reached)
-                if uses[0] == insert:
-                    self.assertEqual(codes, {(2, 99), (2,) if fails else (0,)})
-
-    def test_a_transaction_open_across_the_restore_stops_it(self):
-        """#3869: its commit was reported afterwards, and in no file."""
-        backup.create(self.archive)
-        for mode in ("WAL", "DELETE"):
-            with self.subTest(mode=mode), self.another_program(
-                    f"PRAGMA journal_mode={mode}", "BEGIN IMMEDIATE",
-                    "INSERT INTO late VALUES (99)") as run:
-                code, text = self.restore()
-                self.assertEqual((code, run("COMMIT")), (2, "ok"), text)
-                self.assertIn(f"another program has {self.db} locked; run restore again when", text)
-            self.assert_rows([1, 99])
-
-    def test_a_ledger_that_was_blanked_is_put_back_whole(self):
-        backup.create(self.archive)
-        with contextlib.closing(sqlite3.connect(self.db)) as con:
-            con.execute("PRAGMA journal_mode=WAL")
-            con.execute("CREATE TABLE late (x)")
-            con.commit()
-            before = [Path(f"{self.db}{end}").read_bytes() for end in ("", "-wal", "-shm")]
-            with tb.swap_fails_once(self.db, []):
-                code, text = self.restore()
-            self.assertEqual(code, 2, text)
-            self.assertEqual(before[:2], [Path(f"{self.db}{end}").read_bytes()
-                                          for end in ("", "-wal")])
-            con.execute("INSERT INTO late VALUES (1)")
-            con.commit()
-        self.assertEqual(self.litter(), [])
-
-    def test_a_ledger_whose_header_cannot_be_written_back_is_named_and_the_rest_put_back(self):
-        """Also where nothing could be written to it, so that its header is not blank (#3900)."""
-        backup.create(self.archive)
-        runtime = self.home / "diaktoros-runtime.json"
-        runtime.write_text("LIVE")
-        ledger, real = self.db.read_bytes(), Path.open
-        no_space = OSError(errno.ENOSPC, "No space left on device")
-        for writes, blank in (([mock.DEFAULT, no_space], True), ([no_space, no_space], False)):
-            opened = []
-
-            def full(path, mode="r", *a, writes=writes, opened=opened, **kw):
-                file = real(path, mode, *a, **kw)
-                if mode == "r+b":
-                    opened.append(path)
-                    file = mock.Mock(wraps=file)
-                    file.write.side_effect = writes
-                return file
-            with self.subTest(blank=blank):
-                with mock.patch.object(Path, "open", full), tb.swap_fails_once(self.db, []):
-                    code, text = self.restore()
-                self.assertEqual((code, runtime.read_text()), (2, "LIVE"), text)
-                self.assertIn(f"could not be undone for: {self.db} (", text)
-                self.assertIn("No space left on device; one of the ledger's files may have a blank "
-                              "header now, and the newest pre-restore backup in "
-                              f"{backup.backups_dir()} holds its rows; the original is at "
-                              f"{opened[0]})", text)
-                self.assertEqual(len(self.undo_archives()), 1)
-                self.assertEqual(opened[0].read_bytes() != ledger, blank)
-            for old in self.undo_archives():
-                old.unlink()
-            opened[0].unlink()
-            self.db.write_bytes(ledger)
 
     def test_a_ledger_in_use_and_not_written_is_restored_and_undone(self):
         """Its ``-wal`` alone does not refuse the restore: the undo backup holds those rows. Nor
@@ -917,6 +663,7 @@ class WrittenMeanwhile(Fixture):
             code, text = self.restore(dry_run=dry_run)
             self.assertEqual((code, self.install()), (2, before), text)
             self.assertIn(f"{bad}: ", text)
+            self.assertNotIn("backup", text, "none is taken here (#4054)")
         self.assertIn("nothing was written", text)
         self.assertIsNone(migrate.migrating())
         bad.unlink()

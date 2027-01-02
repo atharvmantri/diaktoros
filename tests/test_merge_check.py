@@ -783,7 +783,7 @@ class Posting(unittest.TestCase):
         self.write_fails = True
         logged = []
         self.assertEqual(self.refresh(log=logged.append), 0)
-        self.assertEqual(self.memory(), {})
+        self.assertIsNone(merge_check.posted_state(self.st, 7, HEAD))
         self.assertIn("HTTP 403", logged[0])
         self.write_fails = False
         self.assertEqual(self.refresh(), 1)

@@ -27,7 +27,12 @@ NAMES = ("release#2", "a%2Fb", "what?", "feature/x")
 SENT = {"release#2": "release%232", "a%2Fb": "a%252Fb", "what?": "what%3F", "feature/x": "feature/x"}
 
 # A value named like a ref that is not one, by file and expression, with what it is.
-NOT_A_NAME = {("diaktoros/release_notes.py", "base"): "a commit sha, compared with other shas"}
+NOT_A_NAME = {
+    ("diaktoros/release_notes.py", "base"): "a commit sha, compared with other shas",
+    ("diaktoros/continue_run.py", "fix['branch']"):
+        "quoted in message prose; the compare URL uses gh.ref_path",
+    ("diaktoros/doctor/__init__.py", "base"): "the /repos/{UPSTREAM_REPO} path prefix, not a ref name",
+}
 REF_NAMES = {"base", "branch", "base_ref", "ref", "tag", "target"}
 QUOTERS = {"quote", "ref_path"}
 
@@ -101,6 +106,25 @@ class Sent(unittest.TestCase):
              mock.patch.object(fix_restart, "round_failed"):
             paths = self.paths(lambda: fix_restart.check(cfg, 7, 9))
         self.assertEqual(paths[-1], "/repos/owner/one/git/ref/heads/fix%237")
+
+    def test_check_plugin_version_encodes_the_latest_release_tag(self):
+        seen: list[str] = []
+
+        def request(_loop, path, *args, **kwargs):
+            seen.append(path)
+            if path.endswith("/releases/latest"):
+                return gh.Response({"tag_name": "v1#rc"}, "", 200, {})
+            return gh.Response({"status": "ahead"}, "", 200, {})
+
+        with mock.patch.object(doctor, "installed_commit", return_value=SHA), \
+             mock.patch.object(doctor, "compare_plugin",
+                               return_value=mock.Mock(ahead_by=0, error="")), \
+             mock.patch.object(gh, "request", side_effect=request):
+            doctor.check_plugin_version(loop("main"))
+        compare = [p for p in seen if "/compare/" in p]
+        self.assertEqual(len(compare), 1, seen)
+        self.assertIn("v1%23rc", compare[0])
+        self.assertNotIn("#", compare[0])
 
     def test_a_link_to_a_compare_names_the_base_encoded(self):
         from diaktoros import continue_run
@@ -180,12 +204,14 @@ class Selected(unittest.TestCase):
 
 
 class Source(unittest.TestCase):
+    PATH_PARTS = ("/repos/", "/compare/", "/commits/", "/branches/", "/git/ref/")
+
     def raw(self, source: str, where: str = "x.py") -> list[str]:
         found = []
         for joined in (n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.JoinedStr)):
             text = "".join(v.value for v in joined.values
                            if isinstance(v, ast.Constant) and isinstance(v.value, str))
-            if "/repos/" not in text:
+            if not any(part in text for part in self.PATH_PARTS):
                 continue
             for value in joined.values:
                 if not isinstance(value, ast.FormattedValue):
@@ -212,6 +238,8 @@ class Source(unittest.TestCase):
         self.assertEqual(self.raw(raw), ["x.py:1 {loop['base']}"])
         self.assertEqual(self.raw('p = f"/repos/{repo}/compare/{sha}...{branch}?per_page=1"\n'),
                          ["x.py:1 {branch}"])
+        self.assertEqual(self.raw('p = f"{prefix}/compare/{tag}...{sha}"\n'),
+                         ["x.py:1 {tag}"])
         self.assertEqual(self.raw('p = f"/repos/{repo}/branches/{gh.ref_path(base)}/protection"\n'), [])
         self.assertEqual(self.raw('p = f"/repos/{repo}/commits/{quote(tag)}"\n'), [])
         self.assertEqual(self.raw('p = f"the branch {branch} is gone"\n'), [])

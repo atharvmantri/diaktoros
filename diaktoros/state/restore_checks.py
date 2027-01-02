@@ -36,24 +36,27 @@ def archived_loops(archive: pathlib.Path, manifest: dict, problems: list[str]) -
     and it still replaces the live loop file of that name, so that loop's claims do not count
     either (review on #917: a broken archived file borrowed the live loop's routes). It is named
     in ``problems``: the restore would stop over it half way (#3884)."""
-    from . import backup
+    from . import backup, backup_limits
     loops: dict = {}
     replaced: set[str] = set()
-    place = os.path.realpath(config.config_dir())
+    place = backup_limits.loop_files()
     writes = {backup._path_key(entry["path"]) for entry in manifest["files"]}
     new, old = (config.home() / name for name in config.HOST_FILES["runtime"])
     isolated = (backup._path_key(new) in writes          # as ``host_path`` will choose (#3890)
                 or backup._path_key(old) in writes and not os.path.lexists(new))
-    with tarfile.open(archive, "r:gz") as tar:
+    with backup_limits.opened(archive) as tar:
+        names = backup_limits.names(tar)
         for entry in manifest["files"]:
             target = pathlib.Path(entry["path"])
-            if not target.name.endswith(".json") or os.path.dirname(backup._path_key(target)) != place:
+            if not backup_limits.loop_file(entry["path"], place):
                 continue
             replaced.add(target.stem)        # a live loop's id is its file's stem
             try:
-                loop = config.load_file(target, tar.extractfile(tar.getmember(entry["member"])).read(),
-                                        isolated=isolated)
-            except (KeyError, OSError, AttributeError, tarfile.TarError, config.ConfigError) as exc:
+                member = backup_limits.regular(names, entry["member"], "it",
+                                               backup_limits.LOOP_FILE_MAX)
+                loop = config.load_file(target, tar.extractfile(member).read(), isolated=isolated)
+            except (KeyError, OSError, AttributeError, tarfile.TarError, config.ConfigError,
+                    backup.BackupError) as exc:
                 problems.append(f"{target}: the archive's loop file does not load ({exc})")
                 continue
             if loop["id"] == config.config_file_id(target.name):
@@ -161,27 +164,93 @@ def field_problems(entry: dict, live, claims: list) -> list[str]:
     return [f"{', '.join(best or [])} not what this plugin writes for this route"]
 
 
-def _misplaced(target: pathlib.Path, linked: bool) -> str:
-    """Why ``target`` is not written. ``target`` comes from the archive, which is not trusted, so
-    what it says to do is decided by this install alone: a way out is offered only for the one
-    case it fits, a directory of the plugin's that was moved and linked back (#3961)."""
+def _gone(link) -> bool:
+    """Whether what symlink ``link`` points to is not there. Only that: a target that is there
+    and cannot be reached (no permission, a loop of links, an I/O error) is not gone, and the
+    strict reads that follow say what is wrong with it."""
+    try:
+        os.stat(link)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _misplaced(target: pathlib.Path, linked: bool, folder: bool = False) -> tuple[str, bool]:
+    """Why ``target`` (a directory when ``folder``) is not written, and whether that is a way
+    out for a symlink that points to nothing. ``target`` comes from the
+    archive, which is not trusted, so what it says to do is decided by this install alone: a way
+    out is offered only for the one case it fits, a directory of the plugin's that was moved and
+    linked back (#3961), its target there or not (#4009). The way out is always to move the
+    outermost link aside, which clears the whole path, a dead link further down included."""
     plain = (f"{target}: outside this plugin's places (the Hermes home, the loop files' "
              "directory and the archive's state directories) or behind a symlink")
     links = [step for step in [*reversed(target.parents), target] if os.path.islink(step)]
     if not linked or not links:
-        return plain
+        return plain, False
     link = links[0]
     home = pathlib.Path(os.path.abspath(config.home()))
     ours = home in link.parents or link in {pathlib.Path(os.path.abspath(config.state_dir(loop)))
                                             for loop in config.readable_loops()[0]}
-    if not ours or not os.path.isdir(link):     # the outermost link: moving it clears the path
-        return f"{plain} ({link} is a symlink)"
-    return (f"{link} is a symlink (to {os.path.realpath(link)}): a restore never writes to a "
+    # The first link on the path that stands for a directory and points to nothing.
+    dead = next((step for step in links if (folder or step != target) and _gone(step)), None)
+    if not ours or not (dead or os.path.isdir(link)):   # one to a single file is no directory
+        return f"{plain} ({link} is a symlink)", False
+    gone = "which is not there (is its disk mounted?)"
+    where = f"{os.readlink(link)}, {gone}" if dead == link else os.path.realpath(link)
+    if dead not in (None, link):
+        where += f"; below it {dead} is a symlink to {os.readlink(dead)}, {gone}"
+    return (f"{link} is a symlink (to {where}): a restore never writes to a "
             f"path behind a symlink, so nothing under it can be put back. Move the link aside "
             f"(`mv {shlex.quote(str(link))} {shlex.quote(f'{link}.link')}`) and restore again: "
             "the files this archive holds for that directory are written to an ordinary "
-            "directory at that path. To keep them where the link pointed, move that directory "
-            "there afterwards and link it back")
+            "directory at that path, and anything else in the directory stays where the link "
+            "pointed. To keep them where the link pointed, move that directory "
+            "there afterwards and link it back"), dead is not None
+
+
+def gone_links(manifest: dict) -> list[str]:
+    """What to say, once for each link, when a symlink on the way to a file or a state directory
+    of the archive points to nothing (#4009, #4033): that is what a directory moved to another
+    disk looks like once the disk has failed, which is when a restore is wanted. Asked before
+    anything else is read or made, since every other look at such a path fails on the link.
+    ``_misplaced`` decides what is gone and whose the link is, and says so itself: the words
+    of its message are not searched, since a path is part of them."""
+    from . import migrate
+    asked: dict = {}
+    paths = [(pathlib.Path(entry["path"]), False) for entry in manifest["files"]]
+    paths += [(pathlib.Path(os.path.abspath(raw)), True) for raw in manifest.get("state_dirs") or []
+              if isinstance(raw, str) and pathlib.PurePath(raw).is_absolute()]    # else: refused later
+    # The folder a restore makes before anything else, for its marker (``migrate.hold``).
+    paths.append((pathlib.Path(os.path.abspath(migrate.marker_path().parent)), True))
+    for target, folder in paths:
+        # Files of one directory share their answer: a file's own name, if it is a link, is
+        # no directory's, and adds nothing here.
+        key = (target, folder) if folder else target.parent
+        if key not in asked:
+            asked[key] = _misplaced(target, True, folder)
+    return list(dict.fromkeys(note for note, dead in asked.values() if dead))
+
+
+def live_readable(manifest: dict) -> None:
+    """Raise ``BackupError`` when the live route registry or the scheduler's job store cannot be
+    read, saying what to do about it (#3994): a damaged one is a reason to restore. The job
+    store is read when the archive has a watchdog job to compare, and by the undo backup, which
+    a restore takes when it overwrites anything (#4032): asked here, the dry run and the restore
+    refuse alike."""
+    from . import backup, backup_reads
+
+    def read(what, cost):
+        try:
+            what(backup.BackupError)
+        except backup.BackupError as exc:
+            raise backup.BackupError(
+                f"{exc}. Repair that file, or move it aside and restore again; moving {cost} "
+                "with it (the archive does not hold those), so put them back afterwards") from exc
+    read(backup_reads.all_routes, "the registry takes every route that is not this plugin's")
+    if manifest.get("cron") or backup.existing(manifest):
+        read(backup_reads.watchdog_job, "the job store takes every other scheduled job")
 
 
 def unsafe(manifest: dict, *, allowed_state_dirs=(), archive=None) -> list[str]:
@@ -209,7 +278,7 @@ def unsafe(manifest: dict, *, allowed_state_dirs=(), archive=None) -> list[str]:
         inside = any(parent == root or root in parent.parents for root in roots)
         home_dir = next((d for d in outside if parent == d or d in parent.parents), None)
         if linked or not (inside or home_dir):
-            note = _misplaced(target, linked)
+            note = _misplaced(target, linked)[0]
             problems.extend([] if note in problems else [note])    # one per link, not per file
         elif not inside and home_dir not in named and home_dir not in asked:
             asked.add(home_dir)  # one notice per state directory, not one per path in it
@@ -292,15 +361,24 @@ def require_covered(writes, manifest: dict) -> None:
             + (" ..." if len(left) > 5 else ""))
 
 
+def preview_backup() -> tuple[list, list[dict]]:
+    """What a backup made now would list, and the loops, for a dry run that says one comes first
+    (#4054): raises what that backup would be refused for, and writes nothing."""
+    from . import backup, backup_reads, backup_walk
+    files = backup_reads.loop_files(backup.BackupError)
+    loops = backup_reads.loops(files)
+    listed, skipped = backup._listed_files(loops, lock=False, listed=files)
+    backup._manifest(loops, skipped, None)               # the route registry and the job store
+    backup_walk.kind(run_supervisor.production_ledger(), backup.BackupError, follow=True)
+    return listed, loops
+
+
 def preview_covered(manifest: dict) -> None:
     """``require_covered`` for a dry run (#3835): raise ``BackupError`` when the undo backup of a
     restore of ``manifest`` made now would refuse it. Lists what that backup would hold and writes
     nothing."""
-    from . import backup, backup_reads
     writes = [entry["path"] for entry in manifest["files"]]
-    files = backup_reads.loop_files(backup.BackupError)
-    loops = backup_reads.loops(files)
-    listed = backup._listed_files(loops, lock=False, listed=files)[0]
+    listed, loops = preview_backup()
     held = [entry[0] for entry in listed] + unlisted_state(writes, listed, loops)
     require_covered(writes, {"files": [{"path": path} for path in
                                        [*held, run_supervisor.production_ledger()]]})
@@ -334,7 +412,7 @@ def as_found(path, *, wal: bool = False) -> tuple | None:
         return None
     if wal and not at.st_size:
         return None
-    return at.st_dev, at.st_ino, at.st_size, at.st_mtime_ns
+    return at.st_dev, at.st_ino, at.st_size, at.st_size and at.st_mtime_ns
 
 
 def found_now(manifest: dict) -> dict:
@@ -367,14 +445,14 @@ def refusal(manifest: dict, *, force: bool) -> str:
     cannot be read counts), or existing state it would overwrite without ``--force``. Asked under
     migrate's marker; a refusal writes nothing, so the restore keeps the pause of an interrupted
     migration it picked up (#2594)."""
-    from . import backup, migrate
+    from . import backup, migrate, restore_settle
     try:
         busy = migrate.runs_in_flight()
     except migrate.RunsUnknown as exc:
         return str(exc)
     if busy:
         return (f"{busy} run(s) are in flight or uncertain; wait for them (or reconcile them), "
-                "then run restore again")
+                "then run restore again" + restore_settle.to_reconcile())
     clash = backup.existing(manifest)
     if clash and not force:
         return ("existing state would be overwritten (use --force):\n  " + "\n  ".join(clash[:20])

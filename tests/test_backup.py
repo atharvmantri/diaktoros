@@ -165,6 +165,29 @@ class Tampered(Base):
         self.refused(bad, want="outside this plugin's places")
         self.assertFalse(outside.exists())
 
+    def test_a_path_no_file_can_have_is_refused_in_words(self):
+        """#4106: a NUL, or a surrogate that stands for no byte, ended ``--verify`` and both
+        restores in a traceback; as a state directory, ``--verify`` called the archive good. A
+        name that is only not UTF-8 is a file's name."""
+        for odd, good in (("a\0b", False), ("a\ud800b", False), ("a\udcffb", True)):
+            for path in (self.state / odd / "c.txt", self.state / f"{odd}.txt", self.state / f"{odd}-dir"):
+                def name(m, path=path):
+                    if path.suffix:
+                        m["files"].append({"member": "files/odd", "path": str(path), "kind": "file"})
+                    else:
+                        m["state_dirs"].append(str(path))
+                bad = self.tamper(name, {"files/odd": b"x"})
+                for command, kw in ((cli.cmd_backup, {"out": None, "verify": str(bad)}),
+                                    (cli.cmd_restore, {"file": str(bad), "dry_run": True, "force": True}),
+                                    (cli.cmd_restore, {"file": str(bad), "dry_run": False, "force": True})):
+                    with self.subTest(path=ascii(path), command=command.__name__, dry_run=kw.get("dry_run")):
+                        if good and sys.platform == "darwin" and not kw.get("dry_run", True):
+                            continue                     # macOS makes no such file
+                        code, text = self.run_cmd(command, **kw)
+                        self.assertEqual(code, 0 if good else 2, text)
+                        self.assertEqual("manifest names an unsafe path" in text, not good, text)
+                (self.root / "good.tar.gz").unlink()
+
     def test_a_symlinked_directory_inside_the_home_is_refused(self):
         away = self.root / "away"
         away.mkdir()
@@ -573,7 +596,7 @@ class Create(Base):
         """#1694: only an *empty* lock-named file is scaffolding; one holding data at the
         state-dir root is archived and restore writes it back."""
         lock = self.state / "state.lock"
-        self.assertIn("state.lock", backup._LOCK_NAMES)
+        self.assertIn("state.lock", backup._load_writers())
         lock.write_text("not empty")
         out = self.root / "b.tar.gz"
         backup.create(out)
@@ -1146,10 +1169,10 @@ class LockInventory(unittest.TestCase):
         return found
 
     def fresh_lock_names(self, package_parent):
-        """``backup._LOCK_NAMES`` as a fresh backup process has them: nothing but ``backup`` is
+        """``backup._load_writers()`` as a fresh backup process has them: nothing but ``backup`` is
         imported by this interpreter, so only what ``backup`` itself loads can register."""
         code = ("import json, sys; sys.path.insert(0, sys.argv[1]); "
-                "from diaktoros.state import backup; print(json.dumps(sorted(backup._LOCK_NAMES)))")
+                "from diaktoros.state import backup; print(json.dumps(sorted(backup._load_writers())))")
         done = subprocess.run([sys.executable, "-P", "-c", code, str(package_parent)],
                               capture_output=True, text=True, timeout=120,
                               env={**os.environ, "PYTHONPATH": ""})
@@ -1315,7 +1338,7 @@ class LockInventory(unittest.TestCase):
         self.assertEqual(set(found) - production - set(self.ELSEWHERE), {"brand-new.lock"})
 
     def test_a_lock_name_is_registered_by_the_module_that_names_it(self):
-        self.assertEqual({".onboarding.lock", "conflict-scan.lock"} - backup._LOCK_NAMES, set())
+        self.assertEqual({".onboarding.lock", "conflict-scan.lock"} - backup._load_writers(), set())
         self.assertEqual({onboarding.LOCK, conflict_scan.LOCK} - util.LOCK_NAMES, set())
 
 

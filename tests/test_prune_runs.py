@@ -4,6 +4,7 @@ from __future__ import annotations
 import _home_guard  # noqa: F401  first import: temp HOME/HERMES_HOME (tests/_home_guard.py)
 import importlib.util
 import pathlib
+import re
 import unittest
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / ".github" / "scripts" / "prune_runs.py"
@@ -88,6 +89,24 @@ class Main(unittest.TestCase):
         rc, deleted = self.main(["--keep", "0"], [run(i) for i in range(1, 6)], rate_limit_after=2)
         self.assertEqual(rc, 0)
         self.assertEqual(len(deleted), 3)        # two deleted, the third answered 403: stop
+
+
+class Schedule(unittest.TestCase):
+    WORKFLOW = SCRIPT.parents[1] / "workflows" / "prune-runs.yml"
+
+    def test_about_a_week_of_runs_is_kept_by_schedule_and_by_hand(self):
+        """A day makes up to 235 runs, so the newest 100 were less than a day of logs."""
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"inputs\.keep \|\| '(\d+)'", text), ["1000"])
+        self.assertEqual(re.findall(r'keep"\n +default: "(\d+)"', text), ["1000"])
+
+    def test_a_days_prunes_delete_far_more_runs_than_a_day_makes(self):
+        """Once a week, at 400 a prune, the history grew by about 430 runs a week."""
+        crons = re.findall(r'- cron: "(.+)"', self.WORKFLOW.read_text(encoding="utf-8"))
+        self.assertEqual(len(crons), 1, crons)
+        every = re.fullmatch(r"\d+ \*/(\d+) \* \* \*", crons[0])
+        self.assertIsNotNone(every, crons[0])
+        self.assertGreaterEqual(24 // int(every[1]) * prune_runs.DELETE_MAX, 1000)
 
 
 if __name__ == "__main__":

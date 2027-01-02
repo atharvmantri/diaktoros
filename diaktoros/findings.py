@@ -451,17 +451,24 @@ def including(entry: dict, review: dict | None, head: str) -> dict:
     return apply(known, head, review["body"], review=review.get("id"))
 
 
-def record(loop: dict, number: int, head: str, body: str, review=None) -> None:
+def record(loop: dict, number: int, head: str, body: str, review=None,
+           at: float | None = None) -> None:
     """Record a review that landed, on the record ``check`` judged it on: with the findings a
-    ruling accepted before it ``accepted`` (``accepted_findings``, #3956)."""
+    ruling accepted before it ``accepted`` (``accepted_findings``, #3956). When ``at`` (the
+    review's submission time) is given, settle after ``apply`` too so a review recorded after an
+    ACCEPT ruling that answered it does not leave its findings ``open`` (#3984)."""
     from . import accepted_findings, state as state_mod
     st = state_mod.state_for(loop)
     with st.locked():
         entry = accepted_findings.settle(loop, number, st.findings_get(number))
-        st.findings_put(number, apply(entry, head, body, review=review))
+        entry = apply(entry, head, body, at=at, review=review)
+        if at is not None:
+            entry = accepted_findings.settle(loop, number, entry)
+        st.findings_put(number, entry)
 
 
-def record_once(loop: dict, number: int, head: str, body: str, review: int) -> bool:
+def record_once(loop: dict, number: int, head: str, body: str, review: int,
+                at: float | None = None) -> bool:
     """``record``, unless the review ``review`` was recorded this way before (#1927): a watchdog
     sweep that settles a review the turn could not confirm may be interrupted and repeat this.
     Whether it recorded."""
@@ -474,7 +481,9 @@ def record_once(loop: dict, number: int, head: str, body: str, review: int) -> b
         if review in done:
             return False
         entry = accepted_findings.settle(loop, number, entry)
-        entry = apply(entry, head, body, review=review)
+        entry = apply(entry, head, body, at=at, review=review)
+        if at is not None:
+            entry = accepted_findings.settle(loop, number, entry)
         entry["settled_reviews"] = (done + [review])[-20:]
         st.findings_put(number, entry)
     return True

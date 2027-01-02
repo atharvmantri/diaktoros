@@ -137,8 +137,17 @@ def _listed(tests: list[str], limit: int, about, by_module: bool = False) -> str
     more = len(tests) - len(named)
     if not more:
         return ", ".join(named)
-    where = (": " + ", ".join(f"{name} ({n})" for name, n in sorted(left.items()) if n > 0)
-             if by_module else "")
+    if by_module:
+        remaining = sorted(((name, n) for name, n in left.items() if n > 0),
+                           key=lambda item: (-item[1], item[0]))
+        shown = remaining[:limit]
+        extra = len(remaining) - len(shown)
+        parts = [f"{name} ({n})" for name, n in shown]
+        if extra > 0:
+            parts.append(f"and {extra} more module{'s' if extra != 1 else ''}")
+        where = ": " + ", ".join(parts) if parts else ""
+    else:
+        where = ""
     return ", ".join([*named, f"{'and ' if named else ''}{more} more, not named{where}"])
 
 

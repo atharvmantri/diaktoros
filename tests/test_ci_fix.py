@@ -507,5 +507,87 @@ class Hold(unittest.TestCase):
             self.assertFalse(ci_fix.pending_at("r", 1, "z"))
 
 
+class TestPath(unittest.TestCase):
+    def test_pattern_table(self):
+        should_match = (
+            "tests/foo.py",
+            "src/test/foo.java",
+            "spec/foo_spec.rb",
+            "src/__tests__/foo.ts",
+            "__tests__/bar.js",
+            "test_app.py",
+            "pkg/test_app.py",
+            "conftest.py",
+            "pkg/conftest.py",
+            "foo_test.go",
+            "src/foo.test.ts",
+            "src/foo.spec.js",
+            "src/FooTest.java",
+            "src/FooTest.kt",
+            "src/FooTest.scala",
+        )
+        should_not_match = (
+            "src/contest.py",
+            "src/latest.ts",
+            "src/attest.go",
+            "src/app.py",
+            "src/FooTester.java",
+            "docs/testing.md",
+        )
+        for path in should_match:
+            with self.subTest(match=path):
+                self.assertIsNotNone(ci_fix.TEST_PATH.search(path))
+        for path in should_not_match:
+            with self.subTest(no_match=path):
+                self.assertIsNone(ci_fix.TEST_PATH.search(path))
+
+    def test_fix_history_shows_ts_test_file_instead_of_no_test_files_changed(self):
+        ci_fix._TESTS_SEEN.clear()
+        self.addCleanup(ci_fix._TESTS_SEEN.clear)
+        loop = {"repo": "owner/one", "read_token": "reader"}
+        base_sha, fix_sha = "a" * 40, "b" * 40
+        commits = [{"sha": fix_sha, "parents": [{"sha": base_sha}]}]
+        detail = {"files": [{"filename": "src/foo.test.ts", "status": "modified",
+                             "additions": 1, "deletions": 1, "patch": "-old\n+new"}]}
+        with mock.patch.object(ci_fix, "rows", return_value=[{"head": base_sha, "push_confirmed": 1}]), \
+             mock.patch.object(ci_fix.gh, "pr_commits_read", return_value=(commits, "")), \
+             mock.patch.object(ci_fix.ci_cache, "load", return_value=None), \
+             mock.patch.object(ci_fix.ci_cache, "save"), \
+             mock.patch.object(ci_fix.gh, "api", return_value=detail):
+            text = ci_fix.fix_history(loop, 7)
+        self.assertIn("src/foo.test.ts", text)
+        self.assertNotIn("no test files changed", text)
+
+    def test_four_users_agree_on_new_test_paths(self):
+        import tempfile
+        from diaktoros import bounce, change_proof, change_scope, repro_proof
+
+        # 1. bounce.untested recognizes .test.ts as a test file
+        files = [{"filename": "src/app.ts"}, {"filename": "src/app.test.ts"}]
+        self.assertEqual(bounce.untested(files), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base, head, tree = root / "base", root / "head", root / "tree"
+            for d in (base, head, tree):
+                d.mkdir()
+            # 2. change_scope.test_only treats a PR changing only src/foo.test.ts as test-only
+            (base / "src").mkdir()
+            (head / "src").mkdir()
+            (base / "src" / "foo.test.ts").write_text("old\n")
+            (head / "src" / "foo.test.ts").write_text("new\n")
+            self.assertTrue(change_scope.test_only(base, head))
+
+            # 3. change_proof.apply_tests copies root conftest.py from head into tree
+            (tree / "conftest.py").write_text("OLD = 1\n")
+            (head / "conftest.py").write_text("NEW = 2\n")
+            change_proof.apply_tests(tree, head)
+            self.assertEqual((tree / "conftest.py").read_text(), "NEW = 2\n")
+
+            # 4. repro_proof.source_hunks skips root conftest.py as a test path
+            (base / "conftest.py").write_text("OLD = 1\n")
+            self.assertEqual(repro_proof.source_hunks(base, head), [])
+
+
 if __name__ == "__main__":
     unittest.main()

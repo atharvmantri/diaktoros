@@ -45,6 +45,7 @@ class Fixture(unittest.TestCase):
         self.st = state_mod.state_for(self.loop)
         self.prs = {n: self.open_pr(n, base="b5" if n == 6 else "main") for n in (5, 6, 7)}
         self.approved = {5: True, 6: True, 7: True}
+        self.verdicts: dict = {}           # a PR's review state at its head, when not APPROVED
         self.failing: set = set()          # (kind, number): that read fails, once
         self.red: set = set()              # PR numbers whose CI is failing now
         self.dirty: set = set()            # PR numbers GitHub says no longer merge cleanly
@@ -82,7 +83,7 @@ class Fixture(unittest.TestCase):
             if self.count("reviews", number):
                 return None, "HTTP 502"
             sha = self.current(number)["head"]["sha"]
-            return ([{"id": number, "state": "APPROVED", "commit_id": sha,
+            return ([{"id": number, "state": self.verdicts.get(number, "APPROVED"), "commit_id": sha,
                       "submitted_at": "2026-01-01T00:00:00Z", "user": {"login": "rev", "id": 7}}]
                     if self.approved.get(number, True) else []), ""
 
@@ -311,12 +312,14 @@ class WhatIsReadAgain(Fixture):
 
         def gate_marks_while_listing():      # another writer lands as the check lists
             memory = self.st.kv_get(path, {})
-            memory["7"] = {**memory["7"], "state": "pending", "digest": "x"}
+            memory["7"] = {"head": head(7), "state": "pending", "digest": "x", "at": 1.0}
             memory["9"] = {"head": head(9), "state": "pending", "digest": "y", "at": 1.0}
             self.st.kv_set(path, memory)
             return [dict(p) for p in self.prs.values()]
-        self.listings = [[dict(p) for p in self.prs.values()], gate_marks_while_listing]
-        self.assertEqual(self.sweep(), SHARED)
+        self.listings = [[dict(p) for p in self.prs.values()], gate_marks_while_listing,
+                         [*(dict(p) for p in self.prs.values()), self.open_pr(9)]]
+        self.assertEqual(self.sweep(), {kind: n + 1 for kind, n in SHARED.items()},
+                         "7 is read once more: this sweep's reads may be older than its mark (#4030)")
         self.assertEqual([n for n, *_ in self.posted], [7], "7's new mark is replaced, not trusted")
         self.assertIn("9", self.st.kv_get(path, {}), "a mark made after the snapshot is kept")
 

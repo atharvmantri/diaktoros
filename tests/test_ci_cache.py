@@ -136,6 +136,14 @@ class CommitFiles(Base):
         self.assertEqual(calls, 1)
         self.assertIn("| +skip()", text)
 
+    def test_an_entry_filtered_by_an_older_test_pattern_is_read_again_3968(self):
+        """A commit read under the old pattern was saved as no tests; it must be read again."""
+        ci_cache.save(self.loop, "commit-test-patches", "c" * 40, value={"tests": []})
+        text, calls = self.read({"files": [{"filename": "src/foo.test.ts", "status": "modified",
+                                            "additions": 1, "deletions": 1, "patch": "+skip()"}]})
+        self.assertEqual(calls, 1)
+        self.assertIn("| +skip()", text)
+
     def test_a_deeply_nested_commit_entry_is_a_miss(self):
         detail = {"files": [{"filename": "tests/test_x.py", "status": "modified",
                              "additions": 1, "deletions": 9}]}

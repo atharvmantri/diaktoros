@@ -444,6 +444,24 @@ def _rename_loop(spec: str, *, dry_run: bool, admin: str | None) -> tuple[list[s
     return lines, bool(unproven)
 
 
+def _printable() -> None:
+    """Make this process's stdout unable to refuse a character. A file name need not be text,
+    and a strict stdout (Python's under ``en_US.UTF-8``) raises on one it cannot encode: after
+    a backup is written, or inside migrate's or restore's pause, which the error then left
+    held. Every message of ``backup``, ``migrate`` and ``restore`` may carry a path, so this is
+    set once for the command and no message is escaped by itself (#4056).
+
+    Only a stdout that refuses is changed. Under ``C.UTF-8`` and ``POSIX`` Python's stdout is
+    ``surrogateescape``: it never refused such a name and writes its real bytes, which the
+    commands these messages print (``mv``, ``--allow-state-dir``, ``hermes dk restore``) need
+    in order to work when they are run. Escaped there, ``0xe9`` became the six characters
+    ``\\udce9`` inside a quoted path."""
+    reconfigure = getattr(sys.stdout, "reconfigure", None)      # a ``StringIO`` has none
+    if reconfigure is not None and sys.stdout.errors == "strict":
+        with contextlib.suppress(ValueError, OSError):          # closed, or detached
+            reconfigure(errors="backslashreplace")
+
+
 @host_lock.exclusive
 def cmd_migrate(args) -> int:
     """Move an install from the ``hermes-review-loop`` plugin to this one (#425); see ``migrate``.
@@ -453,20 +471,26 @@ def cmd_migrate(args) -> int:
     finished (a run in flight, a shim this plugin did not write, a hook not yet proven);
     re-running finishes what an interrupted run began.
     """
+    _printable()
     from ..state import migrate
     if args.dry_run:
         return _migrate(args)
-    try:
-        with migrate.hold() as left:
-            if left is not None:
-                print(f"migrate: picking up — {migrate.describe(left)}")
-            code = _migrate(args, left)
-            if code == 2:                 # refused before any move: still paused (#2323)
-                migrate.keep_left(left)
-            return code
-    except migrate.MigrationBusy as exc:
-        print(f"cannot migrate: {exc}")
-        return 2
+    with contextlib.ExitStack() as held:
+        try:
+            left = held.enter_context(migrate.hold())
+        except (migrate.MigrationBusy, OSError) as exc:
+            print(f"cannot migrate: {exc}")
+            return 2
+        if left is not None and left.get("restore"):     # it would lift the pause (#3842)
+            migrate.keep_left(left)
+            print(f"cannot migrate: {migrate.half_restored(left)}")
+            return 2
+        if left is not None:
+            print(f"migrate: picking up — {migrate.describe(left)}")
+        code = _migrate(args, left)
+        if code == 2:                 # refused before any move: still paused (#2323)
+            migrate.keep_left(left)
+        return code
 
 
 def _migrate(args, left: dict | None = None) -> int:
@@ -480,23 +504,26 @@ def _migrate(args, left: dict | None = None) -> int:
 
 def _migrate_steps(args, using: contextlib.ExitStack, left: dict | None = None) -> int:
     from .. import run_supervisor
-    from ..state import backup
-    from ..state import migrate
+    from ..state import backup, migrate, restore_checks
     try:
         loops = config.all_loops()
     except config.ConfigError as exc:
         print(f"cannot migrate: {exc}")
         return 2
+    # Before the first move (#496): migrate has no undo, the archive is the undo.
+    pruned: list[pathlib.Path] = []
+    try:
+        if args.dry_run:
+            restore_checks.preview_backup()
+        else:
+            archive = backup.create(pruned=pruned, using=using, held=True, half_moved=left)
+    except (backup.BackupError, OSError, sqlite3.Error, config.ConfigError) as exc:
+        print(f"cannot migrate: the backup before it {'would fail' if args.dry_run else 'failed'} "
+              f"({exc}); nothing was moved")
+        return 2
     if args.dry_run:
         print(f"backup: would write {backup.default_out()} before anything moves")
     else:
-        # Before the first move (#496): migrate has no undo, the archive is the undo.
-        pruned: list[pathlib.Path] = []
-        try:
-            archive = backup.create(pruned=pruned, using=using, held=True, half_moved=left)
-        except (backup.BackupError, OSError, sqlite3.Error, config.ConfigError) as exc:
-            print(f"cannot migrate: the backup before it failed ({exc}); nothing was moved")
-            return 2
         print(f"backup: {archive} (restore with `hermes dk restore {shlex.quote(str(archive))}`)")
         left_out = _left_out(archive, "backup: ")
         if left_out:
@@ -560,6 +587,7 @@ def _verify_backup(args) -> int:
 def cmd_backup(args) -> int:
     """``backup`` (#496): one 0600 archive of everything the plugin owns; see ``backup``.
     With ``--verify FILE`` it writes nothing and reads an existing archive back (#1078)."""
+    _printable()
     from ..state import backup
     if getattr(args, "verify", None):
         if args.out:
@@ -614,11 +642,19 @@ def _left_out(archive: pathlib.Path, before: str = "") -> str | None:
     """What ``backup`` and ``migrate``'s automatic backup both print for what the archive left
     out (its manifest's ``skipped``), or None when it left nothing out (#1694): a writer's
     in-progress temp files and listed files that were gone by the time they were read; and, on a
-    line of their own, the cache directories it does not take (#3612; they end in ``/``)."""
-    from ..state import backup
-    left_out = backup.read_manifest(archive).get("skipped") or []
-    files = [name for name in left_out if not name.endswith("/")]
-    caches = [name for name in left_out if name.endswith("/")]
+    line of their own, the cache directories it does not take (#3612; they end in ``/``), and
+    on another the symlinks it does not follow (#4015; each a ``[path, target]`` pair). Last,
+    a warning when the archive is over a limit a restore asks (``backup_limits``)."""
+    from ..state import backup, backup_limits
+    try:
+        manifest = backup.read_manifest(archive)
+    except backup.BackupError as exc:       # its manifest is over a limit (#4094): said, and the
+        return f"warning: `restore` would refuse this archive as it is: {exc}"     # run goes on
+    left_out = manifest.get("skipped") or []
+    links = [" -> ".join(name) for name in left_out if isinstance(name, list)]
+    names = [name for name in left_out if isinstance(name, str)]
+    files = [name for name in names if not name.endswith("/")]
+    caches = [name for name in names if name.endswith("/")]
     lines = []
     if files:
         lines.append(f"left out ({len(files)} file(s): a writer's in-progress temp files, or "
@@ -628,6 +664,14 @@ def _left_out(archive: pathlib.Path, before: str = "") -> str | None:
         lines.append(f"left out ({len(caches)} cache director{'y' if len(caches) == 1 else 'ies'} "
                      "the host builds again): "
                      + ", ".join(caches[:5]) + (" ..." if len(caches) > 5 else ""))
+    if links:
+        lines.append(f"left out ({len(links)} symlink(s): a backup does not follow one below a "
+                     "directory it archives, so back up what each points to yourself, unless "
+                     "that is in the archive already): "
+                     + ", ".join(links[:5]) + (" ..." if len(links) > 5 else ""))
+    why = backup_limits.over(archive, manifest)
+    if why:     # #4094: said now, not on the day the backup is needed
+        lines.append(f"warning: `restore` would refuse this archive as it is: {why}")
     return f"\n{before}".join(lines) or None     # ``before``: what the caller prints first
 
 
@@ -665,10 +709,15 @@ def _pre_restore_snapshot(left: dict | None = None,
     restore is about to write (``writes``) that vanishes while the snapshot reads it fails the
     snapshot, so the restore writes nothing: unlike a plain ``backup`` (#1694), the undo archive
     must hold every listed file the restore can overwrite (#2413)."""
-    from ..state import backup
+    from ..state import backup, backup_limits
     try:
-        return backup.create(backup.pre_restore_out(), held=True, half_moved=left,
+        made = backup.create(backup.pre_restore_out(), held=True, half_moved=left,
                              must_read=writes)
+        why = backup_limits.over(made)
+        if why:
+            print(f"restore: warning: `restore` would refuse the backup of the live install as "
+                  f"it is: {why}")
+        return made
     except (backup.BackupError, OSError, sqlite3.Error) as exc:
         print(f"cannot restore: the backup of the live install before it failed ({exc}); "
               "nothing was written — fix what it names and run restore again")
@@ -700,18 +749,22 @@ def _restore(args, manifest: dict, archive: pathlib.Path, left: dict | None = No
     # restore's first write (#3534): what the preview refuses, the restore refuses.
     unwritten = "dry run: nothing was written" if args.dry_run else "nothing was written"
     with backup.nothing_written():
-        read, broken = backup.verify(archive)
+        read, broken = backup.verify(archive, staging=True)      # and room to stage it (#4101)
     if broken:
         print("\n".join(lines + [f"restore: NOT RESTORABLE — {p}" for p in broken[:20]] + [unwritten]))
         return 2
     lines.append(f"restore: {read} member(s) read back; any ledger snapshot passed SQLite's "
                  "integrity check")
     if args.dry_run:
+        undo = "the backup of the live install before it would fail: "
         try:
-            restore_checks.preview_covered(manifest)
+            if not backup.existing(manifest):       # the restore takes no such backup (#4054),
+                undo = ""
+                config.all_loops()                  # and reads the loop files itself (#3882)
+            else:
+                restore_checks.preview_covered(manifest)
         except (backup.BackupError, OSError, config.ConfigError) as exc:    # as the snapshot (#3862)
-            print("\n".join([*lines, "restore: REFUSED — the backup of the live install before it "
-                             f"would fail: {exc}", unwritten]))
+            print("\n".join([*lines, f"restore: REFUSED — {undo}{exc}", unwritten]))
             return 2
         print("\n".join([*lines, unwritten]))
         return 0
@@ -755,7 +808,7 @@ def _restore_write(manifest: dict, archive: pathlib.Path, left: dict | None,
     if isinstance(manifest.get("migrating"), dict):
         migrate.keep_paused(manifest["migrating"])      # #1054: the pause these records need
         lines.append("restore: NOT FINISHED — the install is paused by the restored migration "
-                     "marker; run `hermes dk migrate` to finish the move")
+                     f"marker; run {migrate.finish(migrate.migrating() or {})} to finish it")
     if manifest.get("routes"):
         routes.restore_entries(manifest["routes"])
         lines.append(f"restore: {len(manifest['routes'])} route entr(ies) put back")
@@ -779,7 +832,8 @@ def cmd_restore(args) -> int:
     """``restore`` (#496): put a backup back, paused with migrate's marker; see ``backup``.
     Works on a private copy of the archive, so the bytes it checks are the bytes it puts back
     whatever happens to the file it was given (#3534)."""
-    from ..state import backup
+    _printable()
+    from ..state import backup, migrate
     archive = pathlib.Path(args.file).expanduser()
     try:
         backup.read_manifest(archive)        # not a backup: refused by its own name, not copied
@@ -787,7 +841,9 @@ def cmd_restore(args) -> int:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
             return _restore_from(args, shutil.copyfile(archive, pathlib.Path(scratch) / "archive"))
     except (backup.BackupError, OSError, sqlite3.Error, config.ConfigError) as exc:
-        print(f"cannot restore: {exc}")
+        left = migrate.migrating() or {}         # past the first live write: still paused
+        print(f"cannot restore: {exc}" + ("; the install stays paused until you run "
+              f"{migrate.finish(left)}" if left.get("restore") or left.get("untouched") else ""))
         return 2
 
 
@@ -799,9 +855,23 @@ def _restore_from(args, archive: pathlib.Path) -> int:
     try:
         manifest = backup.read_manifest(archive)
         manifest["files"] = restore_checks.one_each(manifest)
+        try:
+            with backup.nothing_written():      # reads: whatever goes wrong is said in words
+                gone = restore_checks.gone_links(manifest)
+                if not gone:
+                    restore_checks.live_readable(manifest)
+        except backup.NothingWritten as exc:
+            print(f"cannot restore: {exc}" + ("" if args.dry_run else "; nothing was written"))
+            return 2
+        if gone:
+            print("\n".join([f"restore: REFUSED — {note}" for note in gone] + ["nothing was written"]))
+            return 2
         if args.dry_run:
             return _restore(args, manifest, archive)
-        with migrate.hold() as left:
+        again = [os.path.abspath(pathlib.Path(args.file).expanduser())]       # what to run again
+        for folder in getattr(args, "allow_state_dir", None) or ():
+            again += ["--allow-state-dir", os.path.abspath(pathlib.Path(folder).expanduser())]
+        with migrate.hold(untouched=again) as left:
             try:
                 with backup.nothing_written():
                     refused = restore_checks.refusal(manifest, force=args.force)
@@ -1360,7 +1430,7 @@ def add_backup(sub) -> None:  # noqa: ANN001
                           "Archives written with --out, before this existed, or by hand are "
                           "never counted or deleted")
     bak.add_argument("--verify", metavar="FILE", default=None,
-                     help="write nothing: read this archive back (manifest, every member, the "
+                     help="write nothing: read this archive back (manifest, every member a restore puts back, the "
                           "ledger snapshot's SQLite integrity check) and report whether it is "
                           "restorable (exit 2 if not)")
     bak.set_defaults(func=cmd_backup)
@@ -1373,7 +1443,7 @@ def add_restore(sub) -> None:  # noqa: ANN001
     rest.add_argument("file", metavar="FILE", help="an archive `backup` wrote")
     rest.add_argument("--dry-run", action="store_true",
                       help="report what would be restored and overwritten, and read the archive "
-                           "back (every member, the ledger's integrity); write nothing")
+                           "back (every member it puts back, the ledger's integrity); write nothing")
     rest.add_argument("--force", action="store_true",
                       help="overwrite existing state (refused without it)")
     rest.add_argument("--allow-state-dir", action="append", default=None, metavar="DIR",

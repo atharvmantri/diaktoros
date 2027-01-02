@@ -29,16 +29,17 @@ SECTION_CHARS = 8000
 
 
 def _ruling(loop: dict, number: int, db, review: dict | None) -> tuple[str, float] | None:
-    """``(head, launched)`` of the PR's newest ruling when it is an ACCEPT made before the GitHub
-    review ``review`` (any, when None), else None. A review with no time is not shown to be later."""
+    """``(head, launched)`` of the PR's newest ruling (made before the GitHub review ``review``
+    when given) when it is an ACCEPT, else None. A review with no time is not shown to be later."""
     from .run_supervisor import production_ledger, views
-    row = views.newest_ruling_launch(db or production_ledger(), loop["repo"], number)
+    before = None
+    if review is not None:
+        before = util.iso_epoch(review.get("submitted_at"))
+        if before is None:                            # ``ruling_rescue.ruled``'s rule
+            return None
+    row = views.newest_ruling_launch(db or production_ledger(), loop["repo"], number, before=before)
     if row is None or row["verdict"] != "ACCEPT" or not isinstance(row["launched"], (int, float)):
         return None
-    if review is not None:
-        at = util.iso_epoch(review.get("submitted_at"))
-        if at is None or at <= row["created"]:       # ``ruling_rescue.ruled``'s rule
-            return None
     return str(row["head"]), float(row["launched"])
 
 

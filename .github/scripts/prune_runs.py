@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Delete old GitHub Actions runs, keeping the newest N and every run the loop still reads (#902).
 
-    python .github/scripts/prune_runs.py --keep 100 [--dry-run]
+    python .github/scripts/prune_runs.py --keep 1000 [--dry-run]
 
 Runs in the ``prune-runs`` workflow with its own ``GITHUB_TOKEN`` (``GITHUB_REPOSITORY`` names the
 repository). Deleting a run removes its logs and artifacts with it.
@@ -72,7 +72,7 @@ def protected_heads(repo: str, token: str) -> set[str]:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--keep", type=int, default=100)
+    parser.add_argument("--keep", type=int, default=1000)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--max-delete", type=int, default=DELETE_MAX,
                         help="most runs deleted in one prune (the rest wait for the next)")

@@ -24,7 +24,7 @@ import os
 import secrets
 import time
 
-from . import backup, migrate
+from . import backup, backup_walk, migrate
 
 
 def refuse(held: bool) -> None:
@@ -45,6 +45,7 @@ def held_off(held: bool):
         yield
         return
     path = migrate.lock_path()
+    backup_walk.kind(path.parent, backup.BackupError, follow=True)   # a dead link, by name (#4016)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -79,6 +80,7 @@ def copying():
     lock, a backup copied with no pause anyone could see). With it up, the backup waits for
     every start already past its pause check (``migrate.admitting``) before copying (F2)."""
     folder = migrate.copy_locks()
+    backup_walk.kind(folder, backup.BackupError, follow=True)
     folder.mkdir(parents=True, exist_ok=True)
     _sweep(folder)
     name = f"{os.getpid()}-{secrets.token_hex(4)}.lock"

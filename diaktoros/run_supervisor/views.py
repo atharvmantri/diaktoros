@@ -621,13 +621,16 @@ def ruling_row(db: str | Path, repo: str, pr: int) -> dict | None:
     return dict(zip(keys, row, strict=True)) if row else None
 
 
-def newest_ruling_launch(db: str | Path, repo: str, pr: int) -> dict | None:
-    """``{verdict, head, launched, created}`` of the newest ruling on this PR, at any head (#3956):
-    ``launched`` is when its turn started, so what it was shown is older. None when there is none, or
-    the ledger is absent or unreadable."""
-    row = _one(db, "SELECT r.verdict, r.head, t.launch_intent, r.created FROM rulings r JOIN runs t "
-                   "ON t.id=r.run_id WHERE r.repo=? AND r.pr=? ORDER BY r.created DESC LIMIT 1",
-               (repo, pr))
+def newest_ruling_launch(db: str | Path, repo: str, pr: int,
+                         before: float | None = None) -> dict | None:
+    """``{verdict, head, launched, created}`` of the newest ruling on this PR (created strictly
+    before ``before`` when given), at any head (#3956): ``launched`` is when its turn started, so
+    what it was shown is older. None when there is none, or the ledger is absent or unreadable."""
+    where = "r.repo=? AND r.pr=?" + (" AND r.created < ?" if before is not None else "")
+    args = (repo, pr, before) if before is not None else (repo, pr)
+    row = _one(db, f"SELECT r.verdict, r.head, t.launch_intent, r.created FROM rulings r JOIN runs t "
+                   f"ON t.id=r.run_id WHERE {where} ORDER BY r.created DESC LIMIT 1",
+               args)
     return dict(zip(("verdict", "head", "launched", "created"), row, strict=True)) if row else None
 
 

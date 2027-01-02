@@ -97,6 +97,30 @@ class ShadowFoundBatches(ts.Ledger):
                 self.assertEqual(
                     stats_shadow.shadow_found(self.db, REPO, SINCE, NOW, lambda n: "open"), {})
 
+    def test_shadow_outcomes_missing_table_returns_empty(self):
+        with ledger.connect(self.db) as con:
+            con.execute("DROP TABLE shadow_reviews")
+        self.assertEqual(stats_shadow.shadow_outcomes(self.db, REPO, SINCE, NOW, {}), {})
+
+    def test_unexpected_operational_error_is_raised(self):
+        import sqlite3
+        self.file_issues(1)
+
+        class LockedCon:
+            row_factory = None
+
+            def execute(self, *_args, **_kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+            def close(self):
+                pass
+
+        with mock.patch.object(stats_shadow, "read_only", return_value=LockedCon()):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                stats_shadow.shadow_found(self.db, REPO, SINCE, NOW, lambda n: "open")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                stats_shadow.shadow_outcomes(self.db, REPO, SINCE, NOW, {})
+
 
 if __name__ == "__main__":
     unittest.main()

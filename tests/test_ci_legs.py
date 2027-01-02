@@ -39,10 +39,12 @@ def evaluate(expr: str, context: dict):
     """One GitHub expression of the subset ci.yml uses, with ``context`` for its names."""
     def fmt(template, *args):
         return re.sub(r"\{(\d+)\}", lambda m: str(args[int(m.group(1))]), template)
+    expr = re.sub(r"^\$\{\{(.*)\}\}$", r"\1", expr.strip())      # an ``if:`` may be written either way
     code = re.sub(r"\b((?:matrix|github|env)\.[A-Za-z_]+)", r"_c['\1']", expr)
-    code = code.replace("&&", " and ").replace("||", " or ")
+    code = re.sub(r"!(?!=)", " not ", code.replace("&&", " and ").replace("||", " or "))
     return eval(code, {"__builtins__": {}, "_c": context,  # noqa: S307  our own workflow only
-                       "fromJSON": json.loads, "format": fmt})
+                       "fromJSON": json.loads, "format": fmt,
+                       "cancelled": lambda: False})
 
 
 def render(value: str, context: dict):

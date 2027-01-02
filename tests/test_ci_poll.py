@@ -142,6 +142,35 @@ class LightPoll(sm.Base):
         self.assertEqual(ages(), ((7, queued[7]), queued))
         self.assertEqual(pending, queued)
 
+    def test_most_stuck_includes_a_ci_held_run_while_pending(self):
+        """#3945: recover() moves a due CI-held waiting row to pending before its poll.
+        stuck() must still pick that row over shorter waits, while excluding ordinary pending
+        rows and shadow rows."""
+        at = time.time()
+        with mock.patch.object(self.sup, "_spawn"):
+            self.sup.enqueue("d-3945-8", "acme/widgets", 8, HEAD, "reviewer")
+            self.sup.enqueue("d-3945-9", "acme/widgets", 9, HEAD, "reviewer")
+            self.sup.enqueue("d-3945-s", "acme/widgets", 10, HEAD, "shadow")
+        with ledger.connect(self.sup.db) as con:
+            con.execute("UPDATE runs SET state='waiting', created=?, updated=?, retry_at=?, "
+                        "error=? WHERE pr=7", (at - 3000, at - 3000, at + 3600, CI_HOLD))
+            con.execute("UPDATE runs SET state='waiting', created=?, updated=?, retry_at=?, "
+                        "error=? WHERE pr=8", (at - 480, at - 480, at + 3600, CI_HOLD))
+            con.execute("UPDATE runs SET state='pending', created=?, updated=?, retry_at=NULL, "
+                        "error=NULL WHERE pr=9", (at - 4000, at - 4000))
+            con.execute("UPDATE runs SET state='waiting', created=?, updated=?, retry_at=?, "
+                        "error=? WHERE pr=10", (at - 5000, at - 5000, at + 3600, CI_HOLD))
+
+        before = stats.stuck(self.sup.db, "acme/widgets", at)
+        self.assertEqual((before["pr"], before["state"], before["since"]), (7, "waiting", at - 3000))
+        with ledger.connect(self.sup.db) as con:
+            con.execute("UPDATE runs SET state='pending', retry_at=NULL, updated=? WHERE pr=7",
+                        (at,))
+        after = stats.stuck(self.sup.db, "acme/widgets", at)
+        self.assertEqual((after["pr"], after["state"], after["since"]), (7, "pending", at - 3000))
+        self.assertEqual(after["why"], CI_HOLD)     # #4061: not the generic "queued"
+        self.assertEqual(stats._why("pending", None), "queued")
+
     def test_when_ci_turns_green_the_full_claim_runs_once(self):
         self.hold()
         self.assertIsNone(self.claim())

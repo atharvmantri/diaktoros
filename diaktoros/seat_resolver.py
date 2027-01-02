@@ -251,8 +251,9 @@ def profile_endpoint(name, block):
         own = ("." + (urlsplit(url).hostname or "")).endswith(".openrouter.ai")
         return url if name == known and (not own or url.lower().startswith("https://")) else ""
     if known in ("anthropic", "openai-codex"):
-        helper = "_anthropic_cfg_base_url" if known == "anthropic" else "_codex_config_base_url"
-        return str(getattr(rp, helper)(dict(block, provider=name)) or "")
+        helper = (rp._anthropic_cfg_base_url if known == "anthropic"
+                  else rp._codex_config_base_url)
+        return str(helper(dict(block, provider=name)) or "")
     row, asked = auth.PROVIDER_REGISTRY[known], auth.PROVIDER_REGISTRY.get(name)
     same = name == known or (asked is not None and asked.id == row.id)
     return url if same and row.auth_type == "api_key" else ""
@@ -574,11 +575,13 @@ if mode == "refresh" and stale and digest(key) == stale:
         if pool is not None and hasattr(pool, "try_refresh_matching"):
             pool.try_refresh_matching(api_key_hint=key)
         else:
-            forced = {"openai-codex": "resolve_codex_runtime_credentials",
-                      "xai-oauth": "resolve_xai_oauth_runtime_credentials",
-                      "qwen-oauth": "resolve_qwen_runtime_credentials"}.get(provider)
-            if forced and hasattr(rp, forced):
-                getattr(rp, forced)(force_refresh=True)
+            forced = {
+                "openai-codex": ("hermes_cli.runtime_provider", "resolve_codex_runtime_credentials"),
+                "xai-oauth": ("hermes_cli.runtime_provider", "resolve_xai_oauth_runtime_credentials"),
+                "qwen-oauth": ("hermes_cli.runtime_provider", "resolve_qwen_runtime_credentials"),
+            }.get(provider)
+            if forced and hasattr(rp, forced[1]):
+                getattr(rp, forced[1])(force_refresh=True)
             elif provider == "nous":
                 from hermes_cli.auth import resolve_nous_runtime_credentials
                 resolve_nous_runtime_credentials(force_refresh=True, stale_access_token=key)

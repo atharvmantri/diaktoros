@@ -47,7 +47,7 @@ import shlex
 import sys
 from typing import NamedTuple
 
-from .. import ci, config, gh, isolation, route_intent
+from .. import ci, config, gh, isolation, route_intent, util
 from ..config import loop_checks
 
 VERIFIED = "verified"
@@ -1176,7 +1176,7 @@ def check_plugin_version(loop: dict, offline: bool = False) -> Check:
     if release.error or not tag:
         return Check(name, UNKNOWN, f"could not read the latest release of {UPSTREAM_REPO}: "
                      f"{gh.one_line(release.error or 'no tag')}")
-    since = gh.request(loop, f"{base}/compare/{tag}...{sha}")
+    since = gh.request(loop, f"{base}/compare/{util.ref_path(tag)}...{sha}")
     status = since.data.get("status") if isinstance(since.data, dict) else None
     main = compare_plugin(loop, sha, "main")
     behind_main = main.ahead_by

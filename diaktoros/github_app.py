@@ -239,7 +239,7 @@ def _as_app(loop: dict, login: str, path: str, method: str = "GET", body=None) -
         gh_calls.record(who, method, path, gh_calls.outcome(path, exc.code, False, headers),
                         headers)
         return gh._outcome(method, path, gh.Response(
-            None, f"HTTP {exc.code}{f' {detail}' if detail else ''}", exc.code, {}))
+            None, f"HTTP {exc.code}{f' {detail}' if detail else ''}", exc.code, headers))
     except Exception as exc:
         if not answered:                                # no HTTP answer: it may have counted
             gh_calls.record(who, method, path, "error")

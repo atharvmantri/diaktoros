@@ -69,10 +69,12 @@ def refusal_rule(final: str) -> str:
     import textwrap
     text = ("If a write is refused, read the reply. When it ends \"nothing was written, "
             "resubmit\", or the client says it refused before sending, the write is unspent: "
-            "correct what the reply names and send the request again in this turn. Every other "
-            "refusal is final: do not retry it, " + final + " A reply saying the outcome is "
-            "**uncertain** or **unknown** means the write may have been published: do not retry "
-            "it, and say exactly what the broker said.")
+            "correct what the reply names and send the request again in this turn. When it says "
+            "\"this issue needs a plan first\", do not send the same request again: follow the "
+            "reply and post the plan with `issue_comment --ask plan`. Every other refusal is "
+            "final: do not retry it, " + final + " A reply saying the outcome is **uncertain** or "
+            "**unknown** means the write may have been published: do not retry it, and say "
+            "exactly what the broker said.")
     return textwrap.fill(text, width=99, initial_indent="   ", subsequent_indent="   ",
                          break_on_hyphens=False) + "\n"
 
@@ -635,6 +637,7 @@ What to do:
 4. Write two or three sentences on how you resolved each file to a file, and ask for the next
    review through the broker with it. The merged head is reviewed fresh. Say nothing about the
    review's findings: this turn answers none of them, and the host heads your summary as a merge.
+""" + refusal_rule("and when nothing was pushed, write why to `/tmp/why.md` and decline as described below.") + """\
 
 If you cannot resolve a file honestly (you cannot tell what one side meant), do not guess and
 do not push. Don't just say so in your summary either: nothing publishes it, and the turn would be

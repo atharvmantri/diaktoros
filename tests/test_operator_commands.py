@@ -396,6 +396,7 @@ class EveryCommand(Printed):
         restore_settle.settled_lines([{"id": run, "repo": tdr.REPO, "pr": 356,
                                        "seat": "reviewer", "readback": False}], out)
         out.append(ruled_wording.cite(self.loop, 356, {"comment": "none", "run_id": ruled}))
+        out.append(restore_settle.to_reconcile())
         return out
 
     def test_every_printed_command_names_the_real_ledger(self):

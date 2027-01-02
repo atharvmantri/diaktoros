@@ -37,7 +37,7 @@ DIFFERENT = {
         "publishes relative to the leased directory fd; the path-based helper can be redirected",
         {"os.replace": 1}),
     "diaktoros/state/backup.py::_stage": (
-        "streams a member of any size; published by ``_swap_in`` with the rest (#3536)",
+        "streams a member of any size; published by ``swap_in`` with the rest (#3536)",
         {"tempfile.mkstemp": 1}),
     "diaktoros/state/restore_undo.py::_take_out": (
         "a failed restore takes its file out of a target's name, moved aside to be looked at",
