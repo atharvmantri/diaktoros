@@ -1080,10 +1080,20 @@ _NON_OAUTH_ONLY_MESSAGES_NAMES = ("._auth_style",)
 
 
 def _may_be_claude_oauth(provider: str, url: str) -> bool:
-    """Whether a Messages-wire seat could take Hermes's Claude subscription branch."""
-    if (provider or "").strip().lower() in ANTHROPIC_ALIASES:
+    """Whether a Messages-wire seat could take Hermes's Claude subscription branch. A ``${VAR}``
+    URL may be the native host, and doctor cannot read its value, so it counts as possible."""
+    if (provider or "").strip().lower() in ANTHROPIC_ALIASES or "${" in (url or ""):
         return True
     return (urlsplit((url or "").strip().lower()).hostname or "") == "api.anthropic.com"
+
+
+def _may_be_kimi_coding(url: str) -> bool:
+    """Whether a URL is Kimi Code's endpoint (Hermes ``_is_kimi_coding_endpoint``: host
+    ``api.kimi.com``, path prefix ``/coding``), or a ``${VAR}`` URL that may be it."""
+    if "${" in (url or ""):
+        return True
+    parts = urlsplit((url or "").strip().lower())
+    return (parts.hostname or "") == "api.kimi.com" and parts.path.startswith("/coding")
 
 
 def _messages_drift(wire: dict, url: str) -> str:
@@ -1092,7 +1102,7 @@ def _messages_drift(wire: dict, url: str) -> str:
     branch, and ``_attribution_headers`` only for Kimi (by provider or ``url``)."""
     if wire["api_mode"] != "anthropic_messages" and not wire["may_speak"]:
         return ""
-    kimi = provider_family(wire["provider"]) == "kimi-coding" or "kimi" in url.lower()
+    kimi = provider_family(wire["provider"]) == "kimi-coding" or _may_be_kimi_coding(url)
     oauth = _may_be_claude_oauth(wire["provider"], url)
     return ", ".join(
         name for name in wire["lacks"]

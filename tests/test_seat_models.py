@@ -1336,7 +1336,11 @@ class ProviderExtras(Base):
         name = "agent.anthropic_adapter._attribution_headers"
         for provider, url, told in (("moonshot", "", name), ("kimi-cn", "", name), ("minimax", "", ""),
                                     ("custom:moon", "https://api.kimi.com/coding", name),
-                                    ("custom:kimi-gw", "https://gw.test/anthropic", "")):
+                                    ("custom:moon", "https://api.kimi.com/coding/v1", name),
+                                    ("custom:moon", "${MOON_URL}", name),
+                                    ("custom:kimi-gw", "https://gw.test/anthropic", ""),
+                                    ("custom:gw", "https://kimi-gw.test/anthropic", ""),
+                                    ("custom:gw", "https://gw.test/kimi/anthropic", "")):
             with self.subTest(provider):
                 wire = {"api_mode": "anthropic_messages", "may_speak": "", "lacks": [name],
                         "provider": provider}
@@ -1353,6 +1357,8 @@ class ProviderExtras(Base):
                 ("kimi-coding", "", ""),
                 ("anthropic", "", name),
                 ("custom:acme", "https://api.anthropic.com", name),
+                # a ${VAR} URL may be the native host, and doctor cannot read its value (F1)
+                ("custom:acme", "${ACME_URL}", name),
             ):
                 with self.subTest(name=name, provider=provider, url=url):
                     wire = {"api_mode": "anthropic_messages", "may_speak": "", "lacks": [name],
