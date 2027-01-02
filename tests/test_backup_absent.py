@@ -580,5 +580,57 @@ class UndoCoverage(Fixture):
             self.assertEqual(str(raised.exception), f"cannot read {stray}: Input/output error")
 
 
+
+class DirectoryThatCannotBeSynced(Fixture):
+    """Review of #4119, F1: a directory that may be written to and not read, or whose filesystem
+    syncs none. What is put there is there, and a backup or restore that works goes on working."""
+
+    @contextlib.contextmanager
+    def unsyncable(self, folder: Path, error: int):
+        """Opening ``folder`` to read (``EACCES``, as with mode 0300), or syncing it, fails."""
+        real_open, real_fsync, sync = os.open, os.fsync, mock.Mock()
+
+        def opened(path, flags, *a, **kw):
+            if error == errno.EACCES and flags & os.O_DIRECTORY and str(path) == str(folder):
+                raise OSError(error, os.strerror(error), str(path))
+            return real_open(path, flags, *a, **kw)
+
+        def fsync(fd):
+            if error != errno.EACCES and os.path.samestat(os.fstat(fd), os.stat(folder)):
+                raise OSError(error, os.strerror(error))
+            real_fsync(fd)
+        with mock.patch.object(os, "open", opened), mock.patch.object(os, "fsync", fsync), \
+                mock.patch.object(os, "sync", sync):
+            yield sync
+
+    def test_a_backup_there_is_written_and_the_whole_system_synced_for_it(self):
+        drop = self.root / "drop"
+        drop.mkdir()
+        for error in (errno.EACCES, errno.EINVAL):
+            for out in (drop / f"{error}.tar.gz", drop / f"new-{error}" / "b.tar.gz"):
+                with self.subTest(errno.errorcode[error], out=out), self.unsyncable(drop, error) as sync:
+                    code, text = self.run_cmd(cli.cmd_backup, out=str(out), keep=None, verify=None)
+                    self.assertEqual(code, 0, text)
+                    self.assertEqual(backup.verify(out)[1], [])
+                    sync.assert_called_once_with()
+
+    def test_a_restore_that_makes_a_directory_there_goes_through(self):
+        out = self.root / "b.tar.gz"
+        backup.create(out)
+        state = config.state_dir(config.load_id("one"))
+        shutil.rmtree(state)
+        with self.unsyncable(state.parent, errno.EACCES) as sync:
+            code, text = self.run_cmd(cli.cmd_restore, file=str(out), dry_run=False, force=True)
+        self.assertEqual(code, 0, text)
+        self.assertTrue(state.is_dir() and sync.called)
+
+    def test_a_disk_that_fails_still_fails_the_backup(self):
+        drop = self.root / "drop"
+        drop.mkdir()
+        with self.unsyncable(drop, errno.EIO):
+            code, text = self.run_cmd(cli.cmd_backup, out=str(drop / "b.tar.gz"), keep=None, verify=None)
+        self.assertEqual((code, list(drop.iterdir())), (2, []), text)
+
+
 if __name__ == "__main__":
     unittest.main()
