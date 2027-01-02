@@ -75,7 +75,8 @@ def _test_mentions(path: Path) -> set[str]:
 
 
 def _test_mentions_text(text: str) -> set[str]:
-    found = set(re.findall(r"\breview_loop\.(\w+)", text))
+    # Patch strings such as "diaktoros.gh.issue_comments_read" do not require an import.
+    found = set(re.findall(r"['\"]diaktoros\.(\w+)", text))
     # Parenthesized names run to the closing parenthesis, over lines; others to the line's end.
     # A comment after a name (the E402 ``noqa`` marker every import after a ``sys.path`` insert
     # carries) is not part of it (#1662).
