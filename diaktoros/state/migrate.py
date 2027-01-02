@@ -307,7 +307,11 @@ def hold(untouched: list[str] | None = None):
                 atomic_write(kept, path.read_bytes())
         mine = {"pid": os.getpid(), "started": time.time(), "untouched": untouched,
                 "restore": (left or {}).get("restore")}
-        state_mod._atomic_write(path, mine)
+        try:
+            state_mod._atomic_write(path, mine)
+        except BaseException:              # it may be in place, and only not synced: nothing has
+            path.unlink(missing_ok=True) if left is None else keep_left(left)   # run, so neither
+            raise                          # does the pause start (#4123)
         yield left
         # Only a normal exit clears the marker (#766): an exception (KeyboardInterrupt too) may
         # come after a step committed, and migration has no global rollback, so the pause stays
