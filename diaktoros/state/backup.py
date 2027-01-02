@@ -539,12 +539,8 @@ def read_manifest(archive: pathlib.Path) -> dict:
     if not isinstance(manifest, dict) or manifest.get("version") != VERSION \
             or not isinstance(manifest.get("files"), list):
         raise BackupError(f"{archive}: unsupported backup manifest")
-    for entry in manifest["files"]:
-        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) \
-                or not isinstance(entry.get("member"), str) \
-                or not pathlib.PurePath(entry["path"]).is_absolute() \
-                or ".." in pathlib.PurePath(entry["path"]).parts:
-            raise BackupError(f"{archive}: manifest names an unsafe path")
+    if not backup_walk.plain_paths(manifest):
+        raise BackupError(f"{archive}: manifest names an unsafe path")
     return manifest
 
 
@@ -553,7 +549,7 @@ def verify(archive: pathlib.Path, staging: bool = False) -> tuple[int, list[str]
 
     Re-reads the manifest (``read_manifest``), asks what the archive would expand to and whether
     the disk has room for it (for a restore's staging too when ``staging``) before it expands
-    anything (``backup_limits``, #3537), reads every member the manifest names to its
+    anything (``backup_limits``, #3537), reads every member a restore would put back to its
     end, reads the whole gzip stream to its end so the trailer is checked too
     (``backup_limits.stream``: a cut or damaged tail fails here even when every member reads)
     and opens each ledger snapshot with SQLite's integrity check. Returns ``(members read, problems)``; no problems means the

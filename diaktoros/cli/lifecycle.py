@@ -504,23 +504,26 @@ def _migrate(args, left: dict | None = None) -> int:
 
 def _migrate_steps(args, using: contextlib.ExitStack, left: dict | None = None) -> int:
     from .. import run_supervisor
-    from ..state import backup
-    from ..state import migrate
+    from ..state import backup, migrate, restore_checks
     try:
         loops = config.all_loops()
     except config.ConfigError as exc:
         print(f"cannot migrate: {exc}")
         return 2
+    # Before the first move (#496): migrate has no undo, the archive is the undo.
+    pruned: list[pathlib.Path] = []
+    try:
+        if args.dry_run:
+            restore_checks.preview_backup()
+        else:
+            archive = backup.create(pruned=pruned, using=using, held=True, half_moved=left)
+    except (backup.BackupError, OSError, sqlite3.Error, config.ConfigError) as exc:
+        print(f"cannot migrate: the backup before it {'would fail' if args.dry_run else 'failed'} "
+              f"({exc}); nothing was moved")
+        return 2
     if args.dry_run:
         print(f"backup: would write {backup.default_out()} before anything moves")
     else:
-        # Before the first move (#496): migrate has no undo, the archive is the undo.
-        pruned: list[pathlib.Path] = []
-        try:
-            archive = backup.create(pruned=pruned, using=using, held=True, half_moved=left)
-        except (backup.BackupError, OSError, sqlite3.Error, config.ConfigError) as exc:
-            print(f"cannot migrate: the backup before it failed ({exc}); nothing was moved")
-            return 2
         print(f"backup: {archive} (restore with `hermes dk restore {shlex.quote(str(archive))}`)")
         left_out = _left_out(archive, "backup: ")
         if left_out:
@@ -753,11 +756,15 @@ def _restore(args, manifest: dict, archive: pathlib.Path, left: dict | None = No
     lines.append(f"restore: {read} member(s) read back; any ledger snapshot passed SQLite's "
                  "integrity check")
     if args.dry_run:
+        undo = "the backup of the live install before it would fail: "
         try:
-            restore_checks.preview_covered(manifest)
+            if not backup.existing(manifest):       # the restore takes no such backup (#4054),
+                undo = ""
+                config.all_loops()                  # and reads the loop files itself (#3882)
+            else:
+                restore_checks.preview_covered(manifest)
         except (backup.BackupError, OSError, config.ConfigError) as exc:    # as the snapshot (#3862)
-            print("\n".join([*lines, "restore: REFUSED — the backup of the live install before it "
-                             f"would fail: {exc}", unwritten]))
+            print("\n".join([*lines, f"restore: REFUSED — {undo}{exc}", unwritten]))
             return 2
         print("\n".join([*lines, unwritten]))
         return 0
@@ -1423,7 +1430,7 @@ def add_backup(sub) -> None:  # noqa: ANN001
                           "Archives written with --out, before this existed, or by hand are "
                           "never counted or deleted")
     bak.add_argument("--verify", metavar="FILE", default=None,
-                     help="write nothing: read this archive back (manifest, every member, the "
+                     help="write nothing: read this archive back (manifest, every member a restore puts back, the "
                           "ledger snapshot's SQLite integrity check) and report whether it is "
                           "restorable (exit 2 if not)")
     bak.set_defaults(func=cmd_backup)
@@ -1436,7 +1443,7 @@ def add_restore(sub) -> None:  # noqa: ANN001
     rest.add_argument("file", metavar="FILE", help="an archive `backup` wrote")
     rest.add_argument("--dry-run", action="store_true",
                       help="report what would be restored and overwritten, and read the archive "
-                           "back (every member, the ledger's integrity); write nothing")
+                           "back (every member it puts back, the ledger's integrity); write nothing")
     rest.add_argument("--force", action="store_true",
                       help="overwrite existing state (refused without it)")
     rest.add_argument("--allow-state-dir", action="append", default=None, metavar="DIR",

@@ -2068,7 +2068,7 @@ pruned. That covers the loop files, the ledger, the route registry and the sched
 as well: only one that is not there counts as missing, and a registry or job store that is not
 valid JSON fails the backup too. A loop's state directory that is a symlink (moved to another
 disk and linked back) is backed up under its usual path. A linked settings file
-(`diaktoros-runtime.json`, `state/diaktoros-pacing.json`, or `diaktoros-host.json`) stops the backup and names the link; `restore` and `migrate` stop too, because each makes its own backup first. A symlink whose target is not there (the
+(`diaktoros-runtime.json`, `state/diaktoros-pacing.json`, or `diaktoros-host.json`) stops the backup and names the link; `migrate` stops too, and so does a `restore` that would overwrite anything, because each makes its own backup first. Their dry runs say so. A symlink whose target is not there (the
 disk is not mounted) is not "not there": it fails the backup, naming the link. Two names of one file (a hard link) are each stored with their own copy of the bytes. The manifest lists each temp and vanished
 file it skipped, and both `backup` and `migrate`'s automatic backup print a `left out` line with
 their count and the first five names; the manifest has the rest. The empty lock files are
@@ -2096,7 +2096,8 @@ on the file, which a filesystem without `flock` does not give. `migrate`'s autom
 prunes with the default of 10. `--keep` is a per-run flag, not a plugin setting, so a scheduled
 backup must pass it to use another count; there is no output-directory setting.
 
-`--verify` reads every member the manifest names, and the whole gzip stream, to its end (so a cut
+`--verify` reads every member a restore would put back (the last one, where the manifest lists a path
+twice), and the whole gzip stream, to its end (so a cut
 or damaged gzip trailer is caught even when every member reads), and runs SQLite's `PRAGMA
 integrity_check` on a temporary copy of the ledger snapshot (deleted afterwards). Exit `0` if the
 archive reads back, `2` with each problem
@@ -2127,7 +2128,7 @@ a file counting once however many loops share it.
 | --- | --- | --- | --- |
 | `--out` | `FILE` |  | where to write it (default: $HERMES_HOME/backups/…); never overwrites a file |
 | `--keep` | `N` |  | after a backup to the default place, keep the newest N archives written there and delete older ones; 0 keeps all (default: 10). Archives written with --out, before this existed, or by hand are never counted or deleted |
-| `--verify` | `FILE` |  | write nothing: read this archive back (manifest, every member, the ledger snapshot's SQLite integrity check) and report whether it is restorable (exit 2 if not) |
+| `--verify` | `FILE` |  | write nothing: read this archive back (manifest, every member a restore puts back, the ledger snapshot's SQLite integrity check) and report whether it is restorable (exit 2 if not) |
 <!-- /flags -->
 
 ### restore
@@ -2254,7 +2255,7 @@ hermes dk restore "<archive-file>"
 <!-- flags:restore -->
 | flag | value | default | what it does |
 | --- | --- | --- | --- |
-| `--dry-run` |  |  | report what would be restored and overwritten, and read the archive back (every member, the ledger's integrity); write nothing |
+| `--dry-run` |  |  | report what would be restored and overwritten, and read the archive back (every member it puts back, the ledger's integrity); write nothing |
 | `--force` |  |  | overwrite existing state (refused without it) |
 | `--allow-state-dir` | `DIR` (repeatable) |  | write this loop state directory, which the archive declares outside the Hermes home (the dry run lists them; repeat per directory) |
 <!-- /flags -->
