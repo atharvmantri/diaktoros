@@ -13,6 +13,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tarfile
 import tempfile
@@ -623,6 +624,30 @@ class DirectoryThatCannotBeSynced(Fixture):
             code, text = self.run_cmd(cli.cmd_restore, file=str(out), dry_run=False, force=True)
         self.assertEqual(code, 0, text)
         self.assertTrue(state.is_dir() and sync.called)
+
+    def test_a_restore_whose_files_go_there_stops_before_its_rows_commit(self):
+        """Round 2, F3: later steps write there too, and their own sync fails: by then the rows
+        were the archive's, and no command it named ended the pause."""
+        from diaktoros.state import migrate
+        queue = config.state_dir(config.load_id("one")) / "queue.json"
+        with contextlib.closing(sqlite3.connect(self.db)) as con:
+            con.execute("CREATE TABLE late (x)")
+            con.execute("INSERT INTO late VALUES (1)")
+            con.commit()
+            out = self.root / "b.tar.gz"
+            backup.create(out)
+            con.execute("UPDATE late SET x = 2")
+            con.commit()
+            queue.write_text('{"live": 1}')
+            for folder in (migrate.marker_path().parent.parent, queue.parent):
+                with self.subTest(folder.name), self.unsyncable(folder, errno.EACCES):
+                    code, text = self.run_cmd(cli.cmd_restore, file=str(out), dry_run=False, force=True)
+                    self.assertEqual(code, 2, text)
+                    self.assertEqual(con.execute("SELECT x FROM late").fetchall(), [(2,)], text)
+                    self.assertEqual(queue.read_text(), '{"live": 1}')
+                    with mock.patch.object(cli.lifecycle, "_migrate", return_value=0):
+                        code, text = self.run_cmd(cli.cmd_migrate, dry_run=False)
+                    self.assertEqual((code, migrate.paused()), (0, None), text)
 
     def test_a_disk_that_fails_still_fails_the_backup(self):
         drop = self.root / "drop"

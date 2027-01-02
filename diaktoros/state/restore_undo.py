@@ -15,6 +15,7 @@ import sqlite3
 import threading
 
 from .. import util
+from ..gate.failures import _fsync_dir
 from . import restore_settle
 from .ledger import LOCK_WAIT_S, read_only
 from .restore_checks import as_found, require_same, written_meanwhile
@@ -143,8 +144,9 @@ def put_rows(staged: pathlib.Path, target: pathlib.Path, undo: list, found: dict
             hold()
         if status == sqlite3.SQLITE_DONE:
             committed.append(True)
-    for folder in {path.parent for path, _ in undo}:       # their new names, before the commit
-        util.sync_dir(folder)
+    for folder in {path.parent for path, _ in undo}:       # their new names, before the commit:
+        # one that cannot be synced stops it here, as later steps would fail there (#4119)
+        _fsync_dir(folder)
     source = sqlite3.connect(staged)                       # private new file
     with contextlib.closing(source), contextlib.closing(sqlite3.connect(
             f"{target.as_uri()}?mode=rw", uri=True, timeout=LOCK_WAIT_S)) as live:

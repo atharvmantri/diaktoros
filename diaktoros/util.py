@@ -200,7 +200,8 @@ def atomic_write(path, data: str | bytes, *, mode: int = 0o600, permit=None,
 def sync_dir(folder) -> None:
     """Return once the names in directory ``folder`` are on disk. One that this process may write
     to and not read, or on a filesystem that syncs no directory, cannot be synced by itself: the
-    whole system is, then, and nothing fails that only wrote there."""
+    whole system is, then (``sync(2)``, which a Mac does not wait for), and nothing fails that
+    only wrote there."""
     try:
         fd = os.open(folder, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
