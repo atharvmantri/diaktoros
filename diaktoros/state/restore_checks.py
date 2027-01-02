@@ -361,15 +361,24 @@ def require_covered(writes, manifest: dict) -> None:
             + (" ..." if len(left) > 5 else ""))
 
 
+def preview_backup() -> tuple[list, list[dict]]:
+    """What a backup made now would list, and the loops, for a dry run that says one comes first
+    (#4054): raises what that backup would be refused for, and writes nothing."""
+    from . import backup, backup_reads, backup_walk
+    files = backup_reads.loop_files(backup.BackupError)
+    loops = backup_reads.loops(files)
+    listed, skipped = backup._listed_files(loops, lock=False, listed=files)
+    backup._manifest(loops, skipped, None)               # the route registry and the job store
+    backup_walk.kind(run_supervisor.production_ledger(), backup.BackupError, follow=True)
+    return listed, loops
+
+
 def preview_covered(manifest: dict) -> None:
     """``require_covered`` for a dry run (#3835): raise ``BackupError`` when the undo backup of a
     restore of ``manifest`` made now would refuse it. Lists what that backup would hold and writes
     nothing."""
-    from . import backup, backup_reads
     writes = [entry["path"] for entry in manifest["files"]]
-    files = backup_reads.loop_files(backup.BackupError)
-    loops = backup_reads.loops(files)
-    listed = backup._listed_files(loops, lock=False, listed=files)[0]
+    listed, loops = preview_backup()
     held = [entry[0] for entry in listed] + unlisted_state(writes, listed, loops)
     require_covered(writes, {"files": [{"path": path} for path in
                                        [*held, run_supervisor.production_ledger()]]})

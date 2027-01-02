@@ -269,7 +269,61 @@ class LinkToNothing(Fixture):
                 item = config.host_path(key)
                 item.parent.mkdir(parents=True, exist_ok=True)
                 item.write_text("{}")
-                self.refused(f"cannot back up symlinked host file {item}", linked(item))
+                with linked(item):                   # where it points, and what to do (#4055)
+                    target = os.readlink(item)
+                self.refused(f"cannot back up symlinked host file {item} (-> {target}); put the "
+                             "file itself there and back up again", linked(item))
+
+    def test_each_dry_run_answers_as_the_real_run_when_the_backup_would_be_refused(self):
+        """#4054: ``migrate``'s said it would go ahead, and ``restore``'s refused for a backup the
+        restore does not take, with nothing of the archive's on the host yet."""
+        good, one = self.root / "good.tar.gz", self.root / "one.tar.gz"
+        queue = self.state / "queue.json"
+        backup.create(good)
+        tb.rewrite_manifest(good, one, lambda manifest: manifest.update(
+            files=[entry for entry in manifest["files"] if entry["path"] == str(queue)],
+            routes={}, cron=None))
+        saved = queue.read_text()
+        runtime = config.host_path("runtime")
+        self.moved(runtime)
+        why = f"cannot back up symlinked host file {runtime}"
+        for dry_run, said in ((True, "would fail"), (False, "failed")):
+            with self.subTest("migrate", dry_run=dry_run):
+                code, text = self.run_cmd(cli.cmd_migrate, dry_run=dry_run)
+                self.assertEqual(code, 2, text)
+                self.assertIn(f"cannot migrate: the backup before it {said} ({why}", text)
+                self.assertNotIn("would write", text)
+            with self.subTest("restore over a file", dry_run=dry_run):
+                code, text = self.run_cmd(cli.cmd_restore, file=str(one), dry_run=dry_run, force=True)
+                self.assertEqual(code, 2, text)
+                self.assertIn(why, text)
+        queue.unlink()
+        for dry_run in (True, False):
+            with self.subTest("restore of what is not there", dry_run=dry_run):
+                code, text = self.run_cmd(cli.cmd_restore, file=str(one), dry_run=dry_run, force=True)
+                self.assertEqual(code, 0, text)
+        self.assertEqual(queue.read_text(), saved)
+
+    def test_migrates_dry_run_reads_what_its_backup_would(self):
+        """#4054: the route registry, the job store and the ledger go into the archive too. A sound
+        install is previewed as before, with nothing written."""
+        registry = routes.subs_path()
+        usual = registry.read_text()
+        registry.write_text("not JSON")
+        code, text = self.run_cmd(cli.cmd_migrate, dry_run=True)
+        self.assertEqual(code, 2, text)
+        self.assertIn(f"the backup before it would fail (cannot read the route registry {registry}", text)
+        registry.write_text(usual)
+        ledger = config.host_path("ledger")
+        disk = self.moved(ledger)
+        with unmounted(disk):
+            code, text = self.run_cmd(cli.cmd_migrate, dry_run=True)
+        self.assertEqual(code, 2, text)
+        self.assertIn(f"the backup before it would fail (cannot read {ledger}", text)
+        code, text = self.run_cmd(cli.cmd_migrate, dry_run=True)
+        self.assertEqual(code, 0, text)
+        self.assertIn("backup: would write ", text)
+        self.assertFalse(backup.backups_dir().exists())
 
     def test_a_path_that_is_really_not_there_is_still_absent(self):
         """Nothing on the way is a dead link: a missing directory, and one below a live link."""

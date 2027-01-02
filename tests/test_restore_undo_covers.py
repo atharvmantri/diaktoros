@@ -663,6 +663,7 @@ class WrittenMeanwhile(Fixture):
             code, text = self.restore(dry_run=dry_run)
             self.assertEqual((code, self.install()), (2, before), text)
             self.assertIn(f"{bad}: ", text)
+            self.assertNotIn("backup", text, "none is taken here (#4054)")
         self.assertIn("nothing was written", text)
         self.assertIsNone(migrate.migrating())
         bad.unlink()

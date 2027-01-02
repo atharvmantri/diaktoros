@@ -165,6 +165,29 @@ class Tampered(Base):
         self.refused(bad, want="outside this plugin's places")
         self.assertFalse(outside.exists())
 
+    def test_a_path_no_file_can_have_is_refused_in_words(self):
+        """#4106: a NUL, or a surrogate that stands for no byte, ended ``--verify`` and both
+        restores in a traceback; as a state directory, ``--verify`` called the archive good. A
+        name that is only not UTF-8 is a file's name."""
+        for odd, good in (("a\0b", False), ("a\ud800b", False), ("a\udcffb", True)):
+            for path in (self.state / odd / "c.txt", self.state / f"{odd}.txt", self.state / f"{odd}-dir"):
+                def name(m, path=path):
+                    if path.suffix:
+                        m["files"].append({"member": "files/odd", "path": str(path), "kind": "file"})
+                    else:
+                        m["state_dirs"].append(str(path))
+                bad = self.tamper(name, {"files/odd": b"x"})
+                for command, kw in ((cli.cmd_backup, {"out": None, "verify": str(bad)}),
+                                    (cli.cmd_restore, {"file": str(bad), "dry_run": True, "force": True}),
+                                    (cli.cmd_restore, {"file": str(bad), "dry_run": False, "force": True})):
+                    with self.subTest(path=ascii(path), command=command.__name__, dry_run=kw.get("dry_run")):
+                        if good and sys.platform == "darwin" and not kw.get("dry_run", True):
+                            continue                     # macOS makes no such file
+                        code, text = self.run_cmd(command, **kw)
+                        self.assertEqual(code, 0 if good else 2, text)
+                        self.assertEqual("manifest names an unsafe path" in text, not good, text)
+                (self.root / "good.tar.gz").unlink()
+
     def test_a_symlinked_directory_inside_the_home_is_refused(self):
         away = self.root / "away"
         away.mkdir()

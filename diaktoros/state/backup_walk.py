@@ -41,6 +41,29 @@ def host_files(error) -> list[pathlib.Path]:
     return found
 
 
+def plain_paths(manifest: dict) -> bool:
+    """Whether each file ``manifest`` lists has a member and an absolute path with no ``..`` in it,
+    and each of them and of its state directories is a name that a file can have."""
+    for entry in manifest["files"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) \
+                or not isinstance(entry.get("member"), str) \
+                or not pathlib.PurePath(entry["path"]).is_absolute() \
+                or ".." in pathlib.PurePath(entry["path"]).parts or not nameable(entry["path"]):
+            return False
+    folders = manifest.get("state_dirs")
+    return not isinstance(folders, list) or all(nameable(folder) for folder in folders
+                                                if isinstance(folder, str))
+
+
+def nameable(path: str) -> bool:
+    """Whether a file can have this name at all (#4106): every look at one with a NUL, or with a
+    surrogate that stands for no byte, raises ``ValueError``. A name that is not UTF-8 is fine."""
+    try:
+        return b"\0" not in os.fsencode(path)
+    except UnicodeEncodeError:
+        return False
+
+
 def kind(path: pathlib.Path, error, follow: bool = False) -> int | None:
     """``path``'s own mode (a symlink's, not its target's, unless ``follow``); None when it is
     not there. Anything else that keeps it from being examined raises ``error``.
