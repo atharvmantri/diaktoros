@@ -88,6 +88,17 @@ class Select(unittest.TestCase):
         self.assertIn("cli", affected.dependents({"config"})[1])        # importers of the package
         self.assertIn("config", affected._test_mentions_text("from diaktoros.config import x\n"))
 
+    def test_patch_target_alone_selects_a_direct_dependent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tests = pathlib.Path(tmp)
+            (tests / "test_a.py").write_text("mock.patch('diaktoros.gh.issue_comments_read')\n")
+            (tests / "test_b.py").write_text("mock.patch('other_diaktoros.gh.issue_comments_read')\n")
+            (tests / "test_c.py").write_text("# See diaktoros.gh.issue_comments_read for context.\n")
+            with mock.patch.multiple(affected, TESTS=tests, PACKAGE=tests / "diaktoros",
+                                     SCRIPTS=tests / "scripts"):
+                self.assertEqual(affected.select(["diaktoros/gh.py"]),
+                                 ["test_home_guard", "test_a", "run_tests"])
+
     def test_a_comment_after_an_imported_name_is_not_part_of_it_1662(self):
         # Every test import after a sys.path insert carries the E402 ``noqa`` marker; a name kept with its
         # comment matched no module, so no test depended on what it imported.
