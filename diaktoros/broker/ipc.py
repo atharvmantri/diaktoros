@@ -542,6 +542,7 @@ class RunBroker(broker_issues.IssueWrites, fixer_writes.FixerWrites):
             if held is not None:
                 return held
         # Consume BEFORE an external write: a lost response cannot lead to a replay.
+        self._consume_capability(operation, decline)
         self._used = True
         after_push = operation == "request_review" and bool(self._pushed_head)
         head = self._pushed_head if after_push else self.scope.head
@@ -619,7 +620,7 @@ class RunBroker(broker_issues.IssueWrites, fixer_writes.FixerWrites):
             raise ProtocolError("fixer must publish a confirmed push first")
         if not isinstance(verdict, str) or not isinstance(body, str) or len(body.encode()) > MAX_BODY:
             raise ProtocolError("invalid review fields")
-        if self._used and not (operation == "request_review" and self._pushed_head):
+        if not self._capability_ok(operation, decline):
             raise ProtocolError("run capability already used")
         answers = operation == "request_review" and body != ""
         if answers:
