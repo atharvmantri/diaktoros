@@ -560,6 +560,11 @@ class RoomOnTheDisk(Fixture):
         with tarfile.open(self.out) as tar:
             return [tar.getmember(entry["member"]).size for entry in manifest["files"]]
 
+    def staged(self) -> list[int]:
+        """What each needs in a restore: the run ledger twice (#4111)."""
+        return [size * (1 + (entry["kind"] == "ledger")) for size, entry in
+                zip(self.sizes(), backup.read_manifest(self.out)["files"], strict=True)]
+
     def test_reading_back_needs_room_for_the_largest_member(self):
         largest = max(self.sizes())
         self.free(largest - 1, 1 << 40)
@@ -582,7 +587,7 @@ class RoomOnTheDisk(Fixture):
         self.assertEqual(backup.verify(self.out)[1], [])
 
     def test_a_restore_needs_room_for_all_it_stages_and_verify_alone_does_not(self):
-        total = sum(self.sizes())
+        total = sum(self.staged())
         self.free(1 << 40, total - 1)
         code, text = self.run_cmd(cli.cmd_backup, out=None, verify=str(self.out))
         self.assertEqual(code, 0, "an archive may be read back on a host it is not restored on")
@@ -593,8 +598,21 @@ class RoomOnTheDisk(Fixture):
             self.assertIn(f", which has {backup_limits.size(total - 1)} free", text)
         self.assertEqual(self.queue.read_text(), '{"changed since": 1}')
 
+    def test_a_restore_needs_room_for_the_ledger_twice(self):
+        """#4111: its rows go into the live one's ``-wal`` while the staged copy is still there."""
+        data = bytes(5000)
+        for kind, needed in (("file", 5000), ("ledger", 10000)):
+            with self.subTest(kind):
+                index = {"m": mock.Mock(size=len(data), isfile=lambda: True)}
+                entry = {**self.entry(self.queue, "m"), "kind": kind}
+                self.free(0, needed - 1)
+                with self.assertRaisesRegex(backup.BackupError, rf"\({needed} bytes\) on the filesystem"):
+                    backup_limits.room(index, [entry], None, True)
+                self.free(0, needed)
+                backup_limits.room(index, [entry], None, True)
+
     def test_with_room_for_all_of_it_the_restore_goes_through(self):
-        self.free(1 << 40, sum(self.sizes()))
+        self.free(1 << 40, sum(self.staged()))
         code, text = self.run_cmd(cli.cmd_restore, file=str(self.out), dry_run=False, force=True)
         self.assertEqual(code, 0, text)
 
@@ -613,7 +631,8 @@ class RoomOnTheDisk(Fixture):
         from diaktoros.state import restore_checks
         manifest = backup.read_manifest(self.out)
         with tarfile.open(self.out) as tar:
-            sizes = {entry["path"]: tar.getmember(entry["member"]).size
+            sizes = {entry["path"]: tar.getmember(entry["member"]).size * (
+                         1 + (entry["kind"] == "ledger"))
                      for entry in restore_checks.one_each(manifest)}
         loops = sum(size for path, size in sizes.items() if Path(path).parent == config.config_dir())
         rest = sum(sizes.values()) - loops
@@ -660,6 +679,9 @@ class RoomOnTheDisk(Fixture):
         self.assertGreater(listed, staged + 256 * 1024 - 1, "the shared file is listed twice")
         self.low(TOTAL_MAX=staged)
         self.assertEqual(backup.verify(shared)[1], [])
+        with tarfile.open(shared) as tar:             # the ledger's rows go into the live one too
+            staged += next(tar.getmember(entry["member"]).size for entry in manifest["files"]
+                           if entry["kind"] == "ledger")
         self.free(1 << 40, staged)
         for dry_run in (True, False):
             code, text = self.run_cmd(cli.cmd_restore, file=str(shared), dry_run=dry_run, force=True)

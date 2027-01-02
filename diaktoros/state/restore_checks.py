@@ -403,7 +403,7 @@ def as_found(path, *, wal: bool = False) -> tuple | None:
         return None
     if wal and not at.st_size:
         return None
-    return at.st_dev, at.st_ino, at.st_size, at.st_mtime_ns
+    return at.st_dev, at.st_ino, at.st_size, at.st_size and at.st_mtime_ns
 
 
 def found_now(manifest: dict) -> dict:
@@ -436,14 +436,14 @@ def refusal(manifest: dict, *, force: bool) -> str:
     cannot be read counts), or existing state it would overwrite without ``--force``. Asked under
     migrate's marker; a refusal writes nothing, so the restore keeps the pause of an interrupted
     migration it picked up (#2594)."""
-    from . import backup, migrate
+    from . import backup, migrate, restore_settle
     try:
         busy = migrate.runs_in_flight()
     except migrate.RunsUnknown as exc:
         return str(exc)
     if busy:
         return (f"{busy} run(s) are in flight or uncertain; wait for them (or reconcile them), "
-                "then run restore again")
+                "then run restore again" + restore_settle.to_reconcile())
     clash = backup.existing(manifest)
     if clash and not force:
         return ("existing state would be overwritten (use --force):\n  " + "\n  ".join(clash[:20])

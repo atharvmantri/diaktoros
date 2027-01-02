@@ -2175,16 +2175,20 @@ uses now, the restore is refused and names it: move it aside first. A dry run is
 (it does not check `install.lock`, nor try the hard links below).
 A file another program writes at a target while the restore runs is not overwritten either, nor are
 rows it adds to the run ledger: the restore stops with exit `2` and leaves them (it needs hard
-links for that, and is refused where a file cannot have one). Close any other program that has the
-run ledger open first. One that is still open can no longer use it, and SQLite tells it `file is
-not a database` (`database is locked` while the restore runs); but one that had not read anything
-yet can still damage the restored ledger, once that is in use. A hard link you made to the ledger
-is the same file, so it cannot be read after the restore either: keep a copy with `hermes dk backup`
-instead. A restore onto an install with nothing to overwrite takes no such backup.
+links for that, and is refused where a file cannot have one). A program that has the run ledger
+open can stay open: it goes on with the restored rows. While it is writing to the ledger the restore
+is refused (`another program has ... locked`). A restore onto an install with nothing to overwrite
+takes no such backup.
 The files are then put back all or none: every member is first written to a temp file
 beside its target, and only when all of them are written are they swapped in; if a swap fails,
 the files already swapped are put back as they were, but for one another program has written
-since: that one stays, and the message names where your original is. A run the archive caught in flight
+since: that one stays, and the message names where your original is. The run ledger goes last: its
+rows are copied into the live file in one SQLite transaction, and once that commits nothing is put
+back. A restore that is stopped before it (killed, or a power loss) can leave the archive's files
+beside the old ledger: the install then stays paused, the watchdog says so with the command that
+finishes the restore, and `migrate` refuses until it has run. One that stopped with nothing changed
+(before its first live write, or with everything put back) stays paused too, until you run it again
+or `migrate`, which ends the pause without it. A run the archive caught in flight
 (claimed, launching or running) is put back as uncertain, never to be replayed: it may have
 written to GitHub, a claimed one too (its worker may have launched it after the copy began). Each
 holds its seat, and nothing more runs in that seat, until you check what it wrote on GitHub and
@@ -2240,7 +2244,7 @@ An archive is treated as outside input. `restore` refuses it (exit `2`, nothing 
   no such live route; an observer route no restored loop owns is refused, because its
   destination cannot be checked;
 - a live route of the same name belongs to something else (even with `--force`);
-- a run is in flight or uncertain.
+- a run is in flight or uncertain (it prints the command that settles each uncertain one).
 
 ```bash
 hermes dk restore "<archive-file>" --dry-run

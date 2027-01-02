@@ -1161,7 +1161,9 @@ gate-failure log and the broker audit log, keep the old repository name as histo
 - the watchdog sweeps nothing and says it's paused.
 
 A `migrate` that dies leaves the marker. The install stays paused, because its records may be
-half moved, and the watchdog says so until you run `migrate` again, which finishes the job.
+half moved, and the watchdog says so until you run `migrate` again, which finishes the job. A
+`restore` holds the same marker; if it dies, the watchdog names the `restore` to run again, and
+`migrate` refuses until you have, unless the restore had changed nothing yet.
 A marker that cannot be read or parsed also keeps the install paused; it is not safe to
 remove it as stale by guesswork. Inspect the filesystem and migration state, then rerun
 `migrate` to recover through the supported workflow.

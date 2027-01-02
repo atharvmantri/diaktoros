@@ -2,30 +2,31 @@
 
 Each step refuses or preserves a file that another program made at a target meanwhile: a name is
 only ever given with a hard link, which refuses one that is taken, and what is taken away is
-moved aside and looked at before it goes. ``backup`` stages the files and keeps the journal.
+moved aside and looked at before it goes. The run ledger keeps its file: its rows are put in last
+(``put_rows``). ``backup`` stages the files and keeps the journal.
 """
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import os
 import pathlib
+import signal
+import sqlite3
+import threading
 
+from .. import util
+from ..gate.failures import _fsync_dir
+from . import restore_settle
+from .ledger import LOCK_WAIT_S, read_only
 from .restore_checks import as_found, require_same, written_meanwhile
 
 FOREIGN = "another program wrote it"
 
-# Where SQLite locks a ledger, and a ``-shm``, to write, checkpoint or recover: (which, how, at,
-# length). The shared one is where each reader has one: it refuses only a program that wants all
-# of it, as in the exclusive locking mode, which has no use for the ``-shm`` (#3892).
-WRITE_LOCKS = ((0, fcntl.LOCK_EX, 0x40000001, 1), (0, fcntl.LOCK_SH, 0x40000002, 510),
-               (2, fcntl.LOCK_EX, 120, 3))
 
-
-def require_links(staged: list[tuple[pathlib.Path, pathlib.Path, bool]]) -> None:
+def require_links(staged: list[tuple[pathlib.Path, pathlib.Path]]) -> None:
     """Fail, before any live file is moved, where a staged file or the live one it replaces
     cannot be hard linked: the restore could not go in, or the original not go back."""
-    for tmp, target, _ in staged:
+    for tmp, target in staged:
         probe = target.with_name(f".restore-link-{os.getpid()}")
         for path in (tmp, target):
             with contextlib.suppress(FileNotFoundError, FileExistsError):
@@ -46,117 +47,148 @@ def put_new(staged: pathlib.Path, target: pathlib.Path) -> None:
         raise written_meanwhile(target) from None
 
 
-def require_untouched(undo: list, staged: list, found: dict | None, blanked=()) -> None:
-    """Raise unless each file that was set aside is still as ``found``, but for the ``blanked``: a
-    program that had it open can write to it there. The rollback then puts it back, with what was
-    written."""
-    targets = {target for _, target, _ in staged}
-    for path, aside in undo:
-        if aside and aside not in blanked and path in (found or ()):
-            require_same(path, aside, found, wal=path not in targets)
-
-
-def blank_ledger(undo: list, staged: list, found: dict | None, blanked: dict) -> None:
-    """Blank the headers of the ledger that ``undo`` ends with, and of its sidecars: SQLite then
-    refuses a connection from before the restore ("file is not a database"). It could otherwise
-    commit to the deleted ledger, or write its old pages into the restored one, whose ``-wal`` it
-    finds by name (#3833); one that had read nothing yet still can, once that ``-wal`` holds page 1
-    (#3842). ``blanked`` keeps each file, open, and the bytes, for ``roll_back``. SQLite's own
-    write locks are held on them from before the last look until the caller closes them, so no
-    other program changes the ledger meanwhile (#3838). To open and close one again would drop its
-    lock. Raises if one is writing now, or did since it was ``found``."""
-    asides = [aside for _, aside in undo[-4:]]
-    for aside in filter(None, asides):
-        with contextlib.suppress(PermissionError):
-            blanked[aside] = aside.open("r+b", buffering=0), b""
-    for which, how, at, length in WRITE_LOCKS:
-        if asides[which] in blanked:
-            try:
-                fcntl.lockf(blanked[asides[which]][0], how | fcntl.LOCK_NB, length, at)
-            except (BlockingIOError, PermissionError):
-                from . import backup  # noqa: PLC0415 - it imports this module
-                raise backup.BackupError(f"another program has {undo[-4][0]} locked; run restore "
-                                         "again when it is done, or closed") from None
-    require_untouched(undo, staged, found)
-    for aside in filter(blanked.get, asides):
-        file = blanked[aside][0]
-        blanked[aside] = file, file.read(136)  # the longest of their headers, the ``-shm``'s
-        file.seek(0)
-        file.write(bytes(len(blanked[aside][1])))
-
-
-def _unblank(asides: list, blanked: dict) -> str:
-    """Write back what ``blank_ledger`` kept, or say why that failed: a ledger whose header is
-    still blank is not put back."""
+@contextlib.contextmanager
+def _ctrl_c_after():
+    """Yields what holds a Ctrl-C back from there on, until the block ends: what is done and the
+    note of it are one step. By its handler, which Python runs in the main thread: a signal mask
+    is one thread's, and any other thread of the process would take the signal for it."""
+    handler, held = signal.getsignal(signal.SIGINT), []
+    if not callable(handler) or threading.current_thread() is not threading.main_thread():
+        yield lambda: None                 # nothing is raised here
+        return
     try:
-        for aside in filter(blanked.get, asides):
-            file, kept = blanked[aside]
-            file.seek(0)
-            file.write(kept)
-    except OSError as exc:
-        from . import backup  # noqa: PLC0415 - it imports this module
-        return (f"{exc}; one of the ledger's files may have a blank header now, and the newest "
-                f"pre-restore backup in {backup.backups_dir()} holds its rows")
-    return ""
+        yield lambda: signal.signal(signal.SIGINT, lambda *args: held.append(args))
+    finally:
+        signal.signal(signal.SIGINT, handler)
+        if held:
+            handler(*held[0])
 
 
-def _take_out(tmp: pathlib.Path, target: pathlib.Path, made: tuple | None,
-              sides: list[str]) -> bool:
-    """Remove the restored file from ``target``, with a ledger's ``sides`` made since: True when
-    it, as it was ``made``, or nothing was there. What another program put there, or wrote to it
-    (a ledger's commits are in its ``-wal`` or ``-journal`` first), goes back, and the answer is
-    False. All is moved to ``tmp`` and names beside it first, so what is looked at is what is
-    removed."""
+def swap_in(staged: list[tuple[pathlib.Path, pathlib.Path]],
+            undo: list[tuple[pathlib.Path, pathlib.Path | None]],
+            found: dict | None = None) -> None:
+    """Put each staged file in place, journalling in ``undo`` how to take it back: a live file it
+    displaces is renamed aside first, as ``(path, aside)``; a path that did not exist is ``(path,
+    None)``. The staged file stays, for ``roll_back``."""
+    for tmp, target in staged:
+        with _ctrl_c_after() as hold:
+            hold()
+            aside = util.set_aside(target, "pre-restore") if os.path.lexists(target) else None
+            undo.append((target, aside))
+        if aside:
+            require_same(target, aside, found)
+        put_new(tmp, target)
+
+
+def require_untouched(undo: list, found: dict | None) -> None:
+    """Raise unless each file that was set aside is still as ``found``: a program that had it open
+    can write to it there. The rollback then puts it back, with what was written."""
+    for path, aside in undo:
+        if aside:
+            require_same(path, aside, found)
+
+
+def make_ready(staged: pathlib.Path, target: pathlib.Path) -> list[dict]:
+    """Settle the ``staged`` copy (``restore_settle.settle``, whose runs are returned), give it the
+    page size of the ledger at ``target``, which SQLite cannot change in a WAL one, and read it
+    back: once its rows are in, there is no way back to a whole ledger."""
+    from . import backup  # noqa: PLC0415 - it imports this module
+    settled = restore_settle.settle(staged)
+    _fit(staged, target)
+    problem = restore_settle.ledger_problem(staged)
+    if problem:
+        raise backup.BackupError(f"{target}: {problem}")
+    return settled
+
+
+def _fit(staged: pathlib.Path, target: pathlib.Path) -> None:
+    con = sqlite3.connect(staged, isolation_level=None)    # private new file
+    with contextlib.closing(con):
+        if os.path.lexists(target):
+            with contextlib.closing(read_only(target)) as live:
+                [size] = live.execute("PRAGMA page_size").fetchone()
+            if con.execute("PRAGMA page_size").fetchone() != (size,):
+                con.execute("PRAGMA journal_mode=DELETE")
+                con.execute(f"PRAGMA page_size={size}")
+                con.execute("VACUUM")
+        if con.execute("PRAGMA page_count").fetchone() == (1,):    # no table: two pages at least,
+            con.execute("CREATE TABLE t (x)")                      # so that ``put_rows`` looks
+            con.execute("DROP TABLE t")                            # before it commits
+
+
+def put_rows(staged: pathlib.Path, target: pathlib.Path, undo: list, found: dict | None,
+             committed: list) -> None:
+    """Replace what the ledger ``target`` holds with what the ``staged`` one does, in the live file
+    and as one SQLite transaction (its backup API, #3842): a program that has it open, used or
+    not, stays on that file and under SQLite's own locks, so it can neither write to a deleted
+    ledger nor put old pages in the restored one. Under the write lock, before anything is
+    written, the ledger and the files set aside (``undo``) must be as ``found``. ``committed`` is
+    filled when the transaction has committed; whatever is raised before leaves the ledger as it
+    was. A Ctrl-C from the last page on waits until both are done (#4109)."""
+    from . import backup  # noqa: PLC0415 - it imports this module
+    looked = []
+
+    def step(status: int, remaining: int, _total: int) -> None:
+        if status & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise backup.BackupError(f"another program has {target} locked; run restore again "
+                                     "when it is done, or closed")
+        if not looked:
+            looked.append(True)
+            for path in (target, pathlib.Path(f"{target}-wal")):
+                if path in (found or ()):
+                    require_same(path, path, found, wal=path != target)
+            require_untouched(undo, found)
+        if remaining == 1:                 # the next step copies it, and commits
+            hold()
+        if status == sqlite3.SQLITE_DONE:
+            committed.append(True)
+    for folder in {path.parent for path, _ in undo}:       # their new names, before the commit
+        _fsync_dir(folder)
+    source = sqlite3.connect(staged)                       # private new file
+    with contextlib.closing(source), contextlib.closing(sqlite3.connect(
+            f"{target.as_uri()}?mode=rw", uri=True, timeout=LOCK_WAIT_S)) as live:
+        live.execute("PRAGMA synchronous=FULL")            # as the supervisor: a commit is on disk
+        with _ctrl_c_after() as hold:
+            source.backup(live, pages=1, progress=step)
+
+
+def _take_out(tmp: pathlib.Path, target: pathlib.Path, made: tuple | None) -> bool:
+    """Remove the restored file from ``target``: True when it, as it was ``made``, or nothing was
+    there. What another program put there, or wrote to it, goes back, and the answer is False. It
+    is moved to ``tmp`` first, so what is looked at is what is removed."""
     tmp.unlink()
-    taken = []
-    for suffix in ["", *sides]:
-        with contextlib.suppress(FileNotFoundError):
-            os.rename(f"{target}{suffix}", f"{tmp}{suffix}")
-            taken.append(suffix)
-    ours = "" not in taken or as_found(tmp) == made
-    if not ours or any(os.lstat(f"{tmp}{s}").st_size for s in taken if s in ("-wal", "-journal")):
-        for suffix in reversed(taken):         # the ledger last: never seen without its ``-wal``
-            _link(pathlib.Path(f"{tmp}{suffix}"), pathlib.Path(f"{target}{suffix}"))
-        ours = False
-    for suffix in taken:
-        os.unlink(f"{tmp}{suffix}")
+    try:
+        os.rename(target, tmp)
+    except FileNotFoundError:
+        return True
+    ours = as_found(tmp) == made
+    if not ours:
+        _link(tmp, target)
+    os.unlink(tmp)
     return ours
 
 
 def roll_back(undo: list[tuple[pathlib.Path, pathlib.Path | None]],
-              staged: list[tuple[pathlib.Path, pathlib.Path, bool]], made: dict,
-              blanked: dict | None = None) -> list[str]:
-    """Undo ``backup._swap_in``'s journal, newest target first: each displaced file goes back,
-    each target that did not exist before is removed. A target another program made, or wrote
-    since it was put in place (``made``: each staged file's ``as_found`` before that), stays, and
-    so do a ledger's sidecars. Returns what could not be put back, as text; a file that could go
-    nowhere is named there with where it is kept, and taken off ``staged``, whose files the caller
-    removes."""
-    left, groups, at = [], [], 0
-    for entry in staged[:]:
-        size = 4 if entry[2] else 1            # a target, and a ledger's three sidecars
-        groups.append((entry, undo[at:at + size]))
-        at += size
-    for entry, moved in reversed([group for group in groups if group[1]]):
-        tmp, target, _ = entry
-        sides = [str(path)[len(str(target)):] for path, _ in moved[1:]]
-        why = _unblank([aside for _, aside in moved], blanked or {})
+              staged: list[tuple[pathlib.Path, pathlib.Path]], made: dict) -> list[str]:
+    """Undo ``swap_in``'s journal, newest target first: each displaced file goes back, each target
+    that did not exist before is removed. A target another program made, or wrote
+    since it was put in place (``made``: each staged file's ``as_found`` before that), stays.
+    Returns what could not be put back, as text; a file that could go nowhere is named there with
+    where it is kept, and taken off ``staged``, whose files the caller removes."""
+    left = []
+    for entry, (target, aside) in reversed(list(zip(staged, undo, strict=False))):
+        tmp, _ = entry
         try:
-            why = why or ("" if _take_out(tmp, target, made[tmp], sides) else FOREIGN)
+            why = "" if _take_out(tmp, target, made[tmp]) else FOREIGN
         except OSError as exc:
             staged.remove(entry)
-            kept = [f"{tmp}{suffix}" for suffix in ("", *sides) if os.path.lexists(f"{tmp}{suffix}")]
-            why = f"{exc}; what was there is at {', '.join(kept)}" if kept else str(exc)
-        for path, aside in moved:
-            problem = why
-            try:
-                if not why and aside:
-                    _link(aside, path)
-                    aside.unlink()
-            except OSError as exc:
-                problem = str(exc)
-            if problem and aside:
-                left.append(f"{path} ({problem}; the original is at {aside})")
-            elif problem and path == target:
-                left.append(f"{path} ({problem})")
+            why = f"{exc}; what was there is at {tmp}" if os.path.lexists(tmp) else str(exc)
+        try:
+            if not why and aside:
+                _link(aside, target)
+                aside.unlink()
+        except OSError as exc:
+            why = str(exc)
+        if why:
+            left.append(f"{target} ({why}{f'; the original is at {aside}' if aside else ''})")
     return left

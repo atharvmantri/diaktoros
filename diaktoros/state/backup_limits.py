@@ -227,8 +227,9 @@ def room(index: dict, entries: list[dict], scratch: str | None, staging: bool) -
     back, as ``members`` returns them. Reading an archive back (``verify``)
     expands one member at a time into ``scratch``, so it needs room for the largest. A restore
     (``staging``) stages every file beside its target before it swaps any, so each filesystem
-    needs room for all that goes to it. The limits above are ceilings; this is what keeps an
-    archive within them from filling a smaller disk part way."""
+    needs room for all that goes to it, and for the run ledger twice: its rows are copied into the
+    live one's ``-wal`` while the staged file is still there (#4111). The limits above are
+    ceilings; this is what keeps an archive within them from filling a smaller disk part way."""
     from . import backup
     known: dict = {}
     need: dict[int, list] = {}
@@ -240,7 +241,8 @@ def room(index: dict, entries: list[dict], scratch: str | None, staging: bool) -
         largest = max(largest, member.size)
         if staging:
             device, free = _free(os.path.dirname(entry["path"]), known)
-            need.setdefault(device, [0, free, os.path.dirname(entry["path"])])[0] += member.size
+            need.setdefault(device, [0, free, os.path.dirname(entry["path"])])[0] += (
+                member.size * (2 if entry.get("kind") == "ledger" else 1))
     found = [(wanted, free, f"the restore stages {size(wanted)} on the filesystem of {where}")
              for wanted, free, where in need.values()]
     if scratch is not None:

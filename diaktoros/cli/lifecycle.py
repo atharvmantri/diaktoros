@@ -477,6 +477,10 @@ def cmd_migrate(args) -> int:
         return _migrate(args)
     try:
         with migrate.hold() as left:
+            if left is not None and left.get("restore"):     # it would lift the pause (#3842)
+                migrate.keep_left(left)
+                print(f"cannot migrate: {migrate.half_restored(left)}")
+                return 2
             if left is not None:
                 print(f"migrate: picking up — {migrate.describe(left)}")
             code = _migrate(args, left)
@@ -796,7 +800,7 @@ def _restore_write(manifest: dict, archive: pathlib.Path, left: dict | None,
     if isinstance(manifest.get("migrating"), dict):
         migrate.keep_paused(manifest["migrating"])      # #1054: the pause these records need
         lines.append("restore: NOT FINISHED — the install is paused by the restored migration "
-                     "marker; run `hermes dk migrate` to finish the move")
+                     f"marker; run {migrate.finish(migrate.migrating() or {})} to finish it")
     if manifest.get("routes"):
         routes.restore_entries(manifest["routes"])
         lines.append(f"restore: {len(manifest['routes'])} route entr(ies) put back")
@@ -821,7 +825,7 @@ def cmd_restore(args) -> int:
     Works on a private copy of the archive, so the bytes it checks are the bytes it puts back
     whatever happens to the file it was given (#3534)."""
     _printable()
-    from ..state import backup
+    from ..state import backup, migrate
     archive = pathlib.Path(args.file).expanduser()
     try:
         backup.read_manifest(archive)        # not a backup: refused by its own name, not copied
@@ -829,7 +833,9 @@ def cmd_restore(args) -> int:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
             return _restore_from(args, shutil.copyfile(archive, pathlib.Path(scratch) / "archive"))
     except (backup.BackupError, OSError, sqlite3.Error, config.ConfigError) as exc:
-        print(f"cannot restore: {exc}")
+        left = migrate.migrating() or {}         # past the first live write: still paused
+        print(f"cannot restore: {exc}" + ("; the install stays paused until you run "
+              f"{migrate.finish(left)}" if left.get("restore") or left.get("untouched") else ""))
         return 2
 
 
@@ -854,7 +860,10 @@ def _restore_from(args, archive: pathlib.Path) -> int:
             return 2
         if args.dry_run:
             return _restore(args, manifest, archive)
-        with migrate.hold() as left:
+        again = [os.path.abspath(pathlib.Path(args.file).expanduser())]       # what to run again
+        for folder in getattr(args, "allow_state_dir", None) or ():
+            again += ["--allow-state-dir", os.path.abspath(pathlib.Path(folder).expanduser())]
+        with migrate.hold(untouched=again) as left:
             try:
                 with backup.nothing_written():
                     refused = restore_checks.refusal(manifest, force=args.force)

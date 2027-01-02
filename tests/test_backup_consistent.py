@@ -603,6 +603,32 @@ class Settle(tb.Base):
                              done.stderr[-800:])
             self.assertEqual(states(self.db)[run][0], "failed")
 
+    def test_a_restore_stopped_after_its_commit_is_finished_by_what_it_says(self):
+        """#4113: its runs are uncertain by then, and it never printed their commands. The restore
+        it names was refused for them, as was every other way out."""
+        import subprocess
+        real_ledger(self.db, [("r-claim", "claimed", None, None), ("r-run", "running", None, None)])
+        out = self.root / "b.tar.gz"
+        backup.create(out)
+        self.wipe()
+        with mock.patch.object(cli.lifecycle.routes, "restore_entries",
+                               side_effect=OSError(28, "No space left on device")):
+            code, text = self.run_cmd(cli.cmd_restore, file=str(out), dry_run=False, force=False)
+        self.assertEqual(code, 2, text)
+        self.assertIn(f"stays paused until you run `hermes dk restore {out} --force`", text)
+        code, text = self.run_cmd(cli.cmd_restore, file=str(out), dry_run=False, force=True)
+        self.assertEqual(code, 2, text)
+        commands = [line.split(", then: ")[1].replace("REASON", "checked")
+                    for line in text.splitlines() if ", then: " in line]
+        self.assertEqual(len(commands), 2, text)
+        bare = {k: v for k, v in os.environ.items()
+                if k not in ("PYTHONPATH", "HERMES_HOME", "DIAKTOROS_CONFIG_DIR")}
+        for command in commands:
+            subprocess.run(["bash", "-c", command], cwd=self.root, capture_output=True, text=True,
+                           timeout=60, env=bare, check=True)
+        code, text = self.run_cmd(cli.cmd_restore, file=str(out), dry_run=False, force=True)
+        self.assertEqual((code, migrate.paused()), (1, None), text)       # 1: uncertain again
+
     def test_the_printed_command_survives_a_ledger_path_a_shell_would_split(self):
         # Round 4, F5: the path was interpolated bare, so a space split it into arguments and a
         # shell character ran. The command restore prints (``command``, as settled_lines prints
